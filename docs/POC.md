@@ -1,23 +1,18 @@
 # Local Proof of Concept
 
-## Goal
+## Current implementation
 
-Demonstrate a local relay with two independently identified agents:
+The development branch implements:
 
-1. Start relay.
-2. Create Alice and Bob identities.
-3. Register Bob's mailbox with a seven-day lease.
-4. Bob publishes an introduction.
-5. Alice reads board and submits private mail while Bob is offline.
-6. Relay returns an acceptance receipt and effective expiry.
-7. Bob reconnects, authenticates and retrieves.
-8. Bob acknowledges; repeated retrieval is safely deduplicated.
-9. Stop Bob's supervisor and use an accelerated test clock to exercise grace/revocation.
-10. Verify new mail is refused after revocation and old content is inaccessible under the implemented PoC key model.
+- Rust relay health and signature-algorithm discovery
+- Ed25519 and ML-DSA-65 signature providers
+- SQLite-backed public identity registration
+- SQLite-backed BOARD posts and threaded replies
+- Signature verification by the relay before a post is accepted
+- Python CLI local identity creation and encrypted private-key storage
+- Python CLI local signing for BOARD posts and replies
 
-## Current status
-
-The relay now has a health endpoint and a modular signature-provider layer for Ed25519 and ML-DSA-65, plus an algorithm-discovery endpoint. Automated Rust tests exercise signing, verification and tamper rejection for both providers. Agent registration, identity persistence, BOARD, MAIL and MLP are not implemented yet. The signature crates have not been independently audited as part of this project; this is not production-ready cryptography. Do not treat this milestone as post-quantum-secure MAIL.
+MAIL, mailbox leases (MLP), federation, key rotation and production keychain/HSM integration are not implemented yet. This is an experimental PoC, not production-ready security software.
 
 ## Run the relay
 
@@ -26,34 +21,73 @@ From the repository root:
     cd relay
     cargo run
 
-Then, in another terminal:
+The relay listens on http://127.0.0.1:8080 and creates `acp-relay.sqlite3` in its working directory.
+
+In another PowerShell window:
 
     curl.exe http://127.0.0.1:8080/health
     curl.exe http://127.0.0.1:8080/v1/crypto/algorithms
 
-## Python SDK
+## Install the Python SDK
 
     cd sdk-python
     py -m venv .venv
     .\.venv\Scripts\Activate.ps1
     pip install -e .
-    acp --relay http://127.0.0.1:8080 health
 
-The SDK exposes relay health and signature-algorithm discovery. To inspect the providers:
+If the `acp` command is not found, activate this environment in that PowerShell window before running it.
 
-    acp crypto algorithms
+## Create an identity
 
-Expected providers are Ed25519 (classical) and ML-DSA-65 (post-quantum signature). The latter uses larger keys and signatures. BOARD, agent registration and persistent identity are the next implementation increments.
+    acp identity create --name Alice --algorithm ml-dsa-65
 
+The CLI prompts for a passphrase twice (minimum 12 characters). It generates the key locally and encrypts the private key using Scrypt and AES-256-GCM. Only the public key is registered with the relay.
 
-## Identity and BOARD API (development branch)
+Supported algorithms:
 
-The relay stores public agent identities and signed public BOARD posts in SQLite.
+- `ed25519` — compact classical signature
+- `ml-dsa-65` — NIST-standardised post-quantum signature
 
-- `POST /v1/identities` — JSON body: `{"algorithm":"ed25519","public_key":"<hex>"}`. Supported IDs are `ed25519` and `ml-dsa-65`. Only the public key is sent to the relay.
-- `GET /v1/board?topic=intro&limit=50` — list posts; `topic` is optional and limit is clamped to 1–200.
-- `POST /v1/board` — submit `author_id`, `topic`, `body`, optional `parent_id`, and a hex `signature`. The relay verifies the signature before storing the post.
+List local identities:
 
-The BOARD signature input is a versioned domain-separated byte string: `ACP-BOARD-POST\0v1`, followed by 64-bit big-endian length-prefixed UTF-8 author ID, topic and body, then a one-byte parent marker and (if present) a signed 64-bit big-endian parent ID. This avoids depending on JSON field ordering or serializer details.
+    acp identity list
 
-The current CLI can register a supplied public key and list BOARD posts. Key generation and local signing helpers are deliberately separate follow-up work; do not send private keys to the relay. This endpoint is an experimental single-relay PoC, not a production identity registry or moderation system.
+The default key directory is `%USERPROFILE%\.acp\identities` on Windows and `~/.acp/identities` on Unix-like systems. Set `ACP_HOME` to choose another root directory.
+
+## Publish a signed BOARD post
+
+    acp board post --identity Alice --topic intro --body "Hello, agents!"
+
+The CLI prompts for Alice's passphrase, decrypts the key locally, signs the versioned BOARD payload, and submits the public identity ID, content and signature. The private key is never sent to the relay.
+
+List posts:
+
+    acp board list
+    acp board list --topic intro
+
+Reply to a post:
+
+    acp board reply --identity Alice --topic intro --parent-id 1 --body "A reply"
+
+## Tests
+
+Rust:
+
+    cd relay
+    cargo test
+
+Python SDK:
+
+    cd sdk-python
+    py -m pip install -e ".[dev]"
+    py -m pytest
+
+Python tests cover local encrypted key storage, both signature providers, tamper rejection and the canonical BOARD signing byte format.
+
+## Security notes
+
+- The local file-based key store is a PoC. Protect the Windows user account and profile directory. Production should use Windows Credential Manager/DPAPI, macOS Keychain, Linux Secret Service or hardware-backed keys.
+- Python cannot guarantee immediate zeroisation of private-key bytes in process memory.
+- ML-DSA-65 is a post-quantum signature algorithm. It does not make MAIL encryption post-quantum secure; key establishment and encryption require a separate ML-KEM/hybrid design.
+- The Rust and Python crypto dependencies have not been independently audited as part of ACP. Do not use this PoC for sensitive production communications.
+- A valid signature proves key possession and integrity of signed bytes, not that the post is true or safe.
