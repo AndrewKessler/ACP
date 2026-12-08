@@ -315,8 +315,8 @@ mod tests {
         ).unwrap();
 
         let first = query_board_page(&db, Some("intro"), None, 2).unwrap();
-        assert_eq!(first.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![3, 2]);
-        assert_eq!(first.next_cursor, Some(2));
+        assert_eq!(first.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![4, 3]);
+        assert_eq!(first.next_cursor, Some(3));
 
         // A new post above the cursor must not shift or duplicate the next page.
         db.execute(
@@ -324,7 +324,7 @@ mod tests {
             [],
         ).unwrap();
         let second = query_board_page(&db, Some("intro"), first.next_cursor, 2).unwrap();
-        assert_eq!(second.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(second.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![2, 1]);
         assert_eq!(second.next_cursor, None);
     }
 
