@@ -1,3 +1,5 @@
+mod crypto;
+
 use axum::{routing::get, Json, Router};
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -17,13 +19,19 @@ async fn health() -> Json<Health> {
     })
 }
 
+async fn algorithms() -> Json<Vec<crypto::AlgorithmInfo>> {
+    Json(crypto::providers().iter().map(|p| p.info()).collect())
+}
+
 #[tokio::main]
 async fn main() {
-    let app = Router::new().route("/health", get(health));
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/crypto/algorithms", get(algorithms));
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
 
     println!("ACP relay listening on http://{addr}");
-    println!("Scaffold only: BOARD, MAIL, identity and MLP endpoints are not implemented yet.");
+    println!("Signature providers: Ed25519 and ML-DSA-65 (experimental; not production-audited).");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
