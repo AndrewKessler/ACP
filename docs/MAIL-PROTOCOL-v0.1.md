@@ -376,8 +376,10 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 ### Phase M0 — Specification and cryptographic validation
 
 - Freeze the envelope schema and deterministic encoding.
-- Evaluate Rust ML-KEM-768 candidates (`pqcrypto-mlkem` and RustCrypto `ml-kem`) against the existing Python `pqcrypto` ML-KEM API; verify FIPS 203 conformance, supported targets/toolchains, key serialisation, zeroisation behaviour, maintenance and audit status before selecting the implementation.
-- Verify Rust/Python ML-KEM-768 interoperability with cross-language known-answer tests before integrating it into the relay or SDK.
+- Initial library evaluation: the existing Python environment exposes `pqcrypto.kem.ml_kem_768` and passes a local encapsulation/decapsulation round trip with the FIPS 203 ML-KEM-768 sizes (1,184-byte public key, 2,400-byte expanded private key, 1,088-byte ciphertext and 32-byte shared secret).
+- Do not select Rust `pqcrypto-mlkem` 0.1.1 for the PoC: RustSec advisory RUSTSEC-2026-0585 reports missing FIPS 203 input checks, and the crate is reported unmaintained. RustCrypto `ml-kem` 0.3.4 is the current PoC candidate; it implements FIPS 203 and uses a 64-byte seed as its preferred decapsulation-key serialization. Its maintainers state that it has not been independently audited, so this is not a production security endorsement.
+- An isolated, test-only Rust/Python interoperability harness has been added under `crypto-interop/`. It checks both directions: Rust key generation with Python encapsulation/Rust decapsulation, and Python key generation with Rust encapsulation/Python decapsulation. It compares SHA-256 fingerprints of the shared secrets and does not print raw shared secrets.
+- Run the cross-language interoperability test before integrating ML-KEM into the relay or SDK. Passing the test demonstrates encoding and algorithm interoperability for the tested libraries; it does not establish FIPS validation, side-channel resistance, independent audit status or production readiness.
 - Select and verify HKDF-SHA-384, AES-256-GCM and ML-DSA-65 library support.
 - Define request-signature canonicalisation and replay protection.
 - Produce cross-language known-answer and envelope test vectors.
