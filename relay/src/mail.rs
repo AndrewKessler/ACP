@@ -110,7 +110,7 @@ struct RegisterMailbox {
     signature: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 struct MailboxStatus {
     agent_id: String,
     state: String,
