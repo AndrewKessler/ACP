@@ -1,0 +1,103 @@
+import json
+import os
+
+import httpx
+import pytest
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pqcrypto.kem.ml_kem_768 import decaps, encaps, keygen
+
+from acp import identity
+from acp.mail import (
+    MailAgent,
+    SUITE_ID,
+    derive_mail_key,
+    mail_kdf_context,
+    prekey_signed_bytes,
+    signed_action_bytes,
+)
+
+
+def _context(**overrides):
+    values = {
+        "suite_id": SUITE_ID,
+        "message_id": "message-001",
+        "sender_agent_id": "acp:ed25519:sender",
+        "recipient_agent_id": "acp:ed25519:recipient",
+        "recipient_prekey_id": "prekey-001",
+        "prekey_claim_id": "claim-001",
+    }
+    values.update(overrides)
+    return mail_kdf_context(**values)
+
+
+def test_mlkem_hkdf_aes_gcm_round_trip_and_context_binding():
+    public_key, private_key = keygen()
+    kem_ciphertext, sender_secret = encaps(public_key)
+    recipient_secret = decaps(private_key, kem_ciphertext)
+    assert sender_secret == recipient_secret
+    assert len(public_key) == 1184
+    assert len(kem_ciphertext) == 1088
+    assert len(sender_secret) == 32
+
+    context = _context()
+    sender_key = derive_mail_key(sender_secret, context)
+    recipient_key = derive_mail_key(recipient_secret, context)
+    nonce = os.urandom(12)
+    aad = b"ACP-MAIL-AEAD\x00v1" + context
+    ciphertext = AESGCM(sender_key).encrypt(nonce, b"hello over ACP MAIL", aad)
+    assert AESGCM(recipient_key).decrypt(nonce, ciphertext, aad) == b"hello over ACP MAIL"
+
+    changed_context = _context(message_id="different-message")
+    changed_key = derive_mail_key(recipient_secret, changed_context)
+    changed_aad = b"ACP-MAIL-AEAD\x00v1" + changed_context
+    with pytest.raises(InvalidTag):
+        AESGCM(changed_key).decrypt(nonce, ciphertext, changed_aad)
+
+
+def test_kdf_context_binds_every_routing_and_claim_field():
+    baseline = _context()
+    for field, value in (
+        ("suite_id", "other-suite"),
+        ("message_id", "message-002"),
+        ("sender_agent_id", "other-sender"),
+        ("recipient_agent_id", "other-recipient"),
+        ("recipient_prekey_id", "other-prekey"),
+        ("prekey_claim_id", "other-claim"),
+    ):
+        assert _context(**{field: value}) != baseline
+
+
+def test_signed_action_and_prekey_encodings_are_domain_separated():
+    a = signed_action_bytes(b"ACP-MAIL-TEST\x00v1", "agent", 10, "00" * 16, b"x")
+    b = signed_action_bytes(b"ACP-MAIL-OTHER\x00v1", "agent", 10, "00" * 16, b"x")
+    assert a != b
+
+    prekey_a = prekey_signed_bytes("agent", "pk", SUITE_ID, b"public", 10, None)
+    prekey_b = prekey_signed_bytes("agent", "pk", SUITE_ID, b"public", 10, 99)
+    assert prekey_a != prekey_b
+
+
+@pytest.mark.anyio
+async def test_local_mail_prekey_is_encrypted_and_can_be_consumed(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACP_HOME", str(tmp_path))
+    created = identity.create_identity("Alice", "ed25519", "correct horse battery")
+    http = httpx.AsyncClient(base_url="http://relay.test", transport=httpx.MockTransport(
+        lambda request: httpx.Response(404, json={"error": "not found"})
+    ))
+    agent = MailAgent(http, "Alice", "correct horse battery")
+    public_key, private_key = keygen()
+    prekey_id = "a" * 32
+    agent._save_prekey(prekey_id, public_key, private_key, 100, 200)
+
+    path = agent._prekey_path(prekey_id)
+    stored = path.read_text(encoding="utf-8")
+    assert private_key.hex() not in stored
+    document, recovered = agent._load_prekey(prekey_id)
+    assert document["agent_id"] == created["agent_id"]
+    assert recovered == private_key
+
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        agent._load_prekey(prekey_id)
+    await http.aclose()
