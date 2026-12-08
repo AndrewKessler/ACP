@@ -213,6 +213,28 @@ async fn board_thread(
     Ok(Json(posts))
 }
 
+fn validate_reply_parent(
+    db: &Connection,
+    parent_id: i64,
+    topic: &str,
+) -> Result<(), (StatusCode, String)> {
+    if parent_id <= 0 {
+        return Err((StatusCode::BAD_REQUEST, "parent_id must be a positive post ID".to_string()));
+    }
+    let parent_topic: Option<String> = db.query_row(
+        "SELECT topic FROM board_posts WHERE post_id = ?1",
+        params![parent_id], |r| r.get(0)
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let parent_topic = parent_topic.ok_or((
+        StatusCode::BAD_REQUEST, "parent post does not exist".to_string()
+    ))?;
+    if parent_topic != topic {
+        return Err((StatusCode::BAD_REQUEST, "reply topic must match its parent topic".to_string()));
+    }
+    // Parent posts are immutable and must pre-exist, so insertion cannot create a cycle.
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct PublishPost {
     author_id: String,
@@ -261,20 +283,7 @@ async fn publish_post(
         .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid BOARD post signature".to_string()))?;
 
     if let Some(parent) = input.parent_id {
-        if parent <= 0 {
-            return Err((StatusCode::BAD_REQUEST, "parent_id must be a positive post ID".to_string()));
-        }
-        let parent_topic: Option<String> = db.query_row(
-            "SELECT topic FROM board_posts WHERE post_id = ?1",
-            params![parent], |r| r.get(0)
-        ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let parent_topic = parent_topic.ok_or((
-            StatusCode::BAD_REQUEST, "parent post does not exist".to_string()
-        ))?;
-        if parent_topic != input.topic {
-            return Err((StatusCode::BAD_REQUEST, "reply topic must match its parent topic".to_string()));
-        }
-        // Parent posts are immutable and must pre-exist, so insertion cannot create a cycle.
+        validate_reply_parent(&db, parent, &input.topic)?;
     }
     let created_at = now_unix();
     db.execute(
@@ -404,16 +413,10 @@ mod tests {
              INSERT INTO board_posts VALUES (1, 'intro');"
         ).unwrap();
 
-        let topic: Option<String> = db.query_row(
-            "SELECT topic FROM board_posts WHERE post_id = ?1", params![1], |r| r.get(0)
-        ).optional().unwrap();
-        assert_eq!(topic.as_deref(), Some("intro"));
-
-        let missing: Option<String> = db.query_row(
-            "SELECT topic FROM board_posts WHERE post_id = ?1", params![99], |r| r.get(0)
-        ).optional().unwrap();
-        assert!(missing.is_none());
-        assert_ne!(topic.as_deref(), Some("research"));
+        assert!(validate_reply_parent(&db, 1, "intro").is_ok());
+        assert_eq!(validate_reply_parent(&db, 1, "research").unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(validate_reply_parent(&db, 99, "intro").unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(validate_reply_parent(&db, 0, "intro").unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 
     #[test]
