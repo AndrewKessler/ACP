@@ -109,6 +109,17 @@ def envelope_signed_bytes(envelope: dict[str, Any]) -> bytes:
     return bytes(out)
 
 
+def envelope_fingerprint(envelope: dict[str, Any]) -> str:
+    signed = envelope_signed_bytes(envelope)
+    signature = bytes.fromhex(envelope["signature"])
+    digest = hashlib.sha256()
+    digest.update(b"ACP-MAIL-ENVELOPE-HASH\x00v1")
+    digest.update(signed)
+    digest.update(struct.pack(">Q", len(signature)))
+    digest.update(signature)
+    return digest.hexdigest()
+
+
 def _protect_private_key(
     secret: bytes, passphrase: str, agent_id: str, prekey_id: str
 ) -> dict[str, str]:
@@ -199,6 +210,7 @@ class MailAgent:
                     created_at INTEGER NOT NULL,
                     received_at INTEGER NOT NULL,
                     plaintext BLOB NOT NULL,
+                    envelope_hash TEXT,
                     acked_at INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS local_mail_outbox (
@@ -212,6 +224,9 @@ class MailAgent:
                     value TEXT NOT NULL
                 );
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(local_mail_messages)")}
+            if "envelope_hash" not in columns:
+                db.execute("ALTER TABLE local_mail_messages ADD COLUMN envelope_hash TEXT")
 
     def _sign(self, message: bytes) -> bytes:
         return local_identity.sign_message(self.algorithm, self.signing_secret, message)
@@ -275,6 +290,14 @@ class MailAgent:
 
     async def ensure_mailbox(self, lease_seconds: int = DEFAULT_LEASE_SECONDS,
                              max_ttl_seconds: int = DEFAULT_TTL_SECONDS) -> dict[str, Any]:
+        identity_response = await self.http.get(
+            f"/v1/identities/{quote(self.agent_id, safe=':')}"
+        )
+        if identity_response.status_code == 404:
+            identity_response = await self.http.post("/v1/identities", json={
+                "algorithm": self.algorithm, "public_key": self.document["public_key"],
+            })
+        identity_response.raise_for_status()
         response = await self.http.get(f"/v1/mailboxes/{quote(self.agent_id, safe=':')}")
         if response.status_code == 200:
             return response.json()
@@ -503,13 +526,32 @@ class MailAgent:
                     raise ValueError("inbox returned an invalid URL-safe message ID")
                 if envelope["recipient_agent_id"] != self.agent_id:
                     raise ValueError("inbox returned a message for another recipient")
+                sender = await self._public_identity(envelope["sender_agent_id"])
+                signed = envelope_signed_bytes(envelope)
+                if not local_identity.verify_message(
+                    sender["algorithm"], bytes.fromhex(sender["public_key"]),
+                    signed, bytes.fromhex(envelope["signature"]),
+                ):
+                    raise ValueError(f"invalid sender signature for message {message_id}")
+                fingerprint = envelope_fingerprint(envelope)
+
                 with self._db() as db:
                     existing = db.execute(
-                        "SELECT 1 FROM local_mail_messages WHERE message_id=?", (message_id,)
+                        "SELECT envelope_hash FROM local_mail_messages WHERE message_id=?",
+                        (message_id,),
                     ).fetchone()
                 if existing:
                     # Crash recovery: the plaintext transaction may have committed
-                    # before prekey deletion or ACK. Never decrypt a processed ID again.
+                    # before prekey deletion or ACK. Verify the same signed envelope
+                    # fingerprint, then ACK without decrypting or redelivering.
+                    if existing[0] is not None and existing[0] != fingerprint:
+                        raise ValueError(f"message ID {message_id} was reused for different signed content")
+                    with self._db() as db:
+                        db.execute(
+                            "UPDATE local_mail_messages SET envelope_hash=COALESCE(envelope_hash, ?) "
+                            "WHERE message_id=?",
+                            (fingerprint, message_id),
+                        )
                     prekey_path = self._prekey_path(envelope["recipient_prekey_id"])
                     if prekey_path.exists():
                         prekey_path.unlink()
@@ -520,14 +562,6 @@ class MailAgent:
                             (int(time.time()), message_id),
                         )
                     continue
-
-                sender = await self._public_identity(envelope["sender_agent_id"])
-                signed = envelope_signed_bytes(envelope)
-                if not local_identity.verify_message(
-                    sender["algorithm"], bytes.fromhex(sender["public_key"]),
-                    signed, bytes.fromhex(envelope["signature"]),
-                ):
-                    raise ValueError(f"invalid sender signature for message {message_id}")
 
                 prekey_document, private_key = self._load_prekey(envelope["recipient_prekey_id"])
                 if (prekey_document["suite_id"] != envelope["suite_id"]
@@ -555,11 +589,11 @@ class MailAgent:
                 with self._db() as db:
                     db.execute(
                         "INSERT INTO local_mail_messages "
-                        "(message_id,sender_agent_id,recipient_agent_id,prekey_id,created_at,received_at,plaintext) "
-                        "VALUES (?,?,?,?,?,?,?)",
+                        "(message_id,sender_agent_id,recipient_agent_id,prekey_id,created_at,received_at,plaintext,envelope_hash) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
                         (message_id, envelope["sender_agent_id"], self.agent_id,
                          envelope["recipient_prekey_id"], envelope["created_at"],
-                         int(time.time()), sqlite3.Binary(plaintext)),
+                         int(time.time()), sqlite3.Binary(plaintext), fingerprint),
                     )
                 self._prekey_path(envelope["recipient_prekey_id"]).unlink()
                 await self._ack(message_id)
