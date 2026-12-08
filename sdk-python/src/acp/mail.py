@@ -367,6 +367,9 @@ class MailAgent:
         document = response.json()
         if document.get("agent_id") != agent_id:
             raise ValueError("identity endpoint returned a mismatched Agent ID")
+        public_key = bytes.fromhex(document["public_key"])
+        if local_identity.agent_id(document["algorithm"], public_key) != agent_id:
+            raise ValueError("identity public key does not derive the returned Agent ID")
         return document
 
     async def send(self, recipient_agent_id: str, plaintext: bytes | str,
@@ -375,6 +378,8 @@ class MailAgent:
             plaintext = plaintext.encode("utf-8")
         if not isinstance(plaintext, bytes):
             raise TypeError("plaintext must be bytes or str")
+        if len(plaintext) > 262128:
+            raise ValueError("plaintext exceeds the relay's 262128-byte AES-GCM payload limit")
         if not 60 <= requested_ttl_seconds <= DEFAULT_TTL_SECONDS:
             raise ValueError("requested TTL must be 60..604800 seconds")
 
@@ -493,6 +498,9 @@ class MailAgent:
             for item in page.get("messages", []):
                 envelope = item["envelope"]
                 message_id = envelope["message_id"]
+                if (not isinstance(message_id, str) or not 1 <= len(message_id) <= 128
+                        or any(not (c.isascii() and (c.isalnum() or c in "-._~")) for c in message_id)):
+                    raise ValueError("inbox returned an invalid URL-safe message ID")
                 if envelope["recipient_agent_id"] != self.agent_id:
                     raise ValueError("inbox returned a message for another recipient")
                 with self._db() as db:
