@@ -27,7 +27,7 @@ from pqcrypto.sign.ml_dsa_65 import verify as mldsa_verify
 
 ALGORITHMS = ("ed25519", "ml-dsa-65")
 STORE_VERSION = 1
-_SCRYPT_N = 2**14
+_SCRYPT_N = 2**15
 _SCRYPT_R = 8
 _SCRYPT_P = 1
 
