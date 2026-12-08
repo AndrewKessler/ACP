@@ -1,0 +1,595 @@
+//! MAIL mailbox, lease and one-time-prekey control plane.
+//! This module stores public KEM material only. Private prekey material stays on agents.
+
+use crate::{crypto, AppState};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use ml_kem::{EncapsulationKey768, TryKeyInit};
+use rand::{rngs::OsRng, RngCore};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_LEASE_SECONDS: i64 = 7 * 24 * 60 * 60;
+const MAX_LEASE_SECONDS: i64 = 30 * 24 * 60 * 60;
+const GRACE_SECONDS: i64 = 24 * 60 * 60;
+const MAX_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
+const CLAIM_SECONDS: i64 = 5 * 60;
+const AUTH_WINDOW_SECONDS: i64 = 5 * 60;
+const MAX_PREKEY_BATCH: usize = 100;
+const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/mailboxes", post(register_mailbox))
+        .route("/v1/mailboxes/:agent_id", get(mailbox_status))
+        .route("/v1/mailboxes/:agent_id/lease/challenge", post(lease_challenge))
+        .route("/v1/mailboxes/:agent_id/lease/renew", post(renew_lease))
+        .route("/v1/mailboxes/:agent_id/prekeys", post(publish_prekeys))
+        .route("/v1/mailboxes/:agent_id/prekeys/claim", post(claim_prekey))
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn decode_hex(value: &str, field: &str) -> Result<Vec<u8>, (StatusCode, String)> {
+    hex::decode(value).map_err(|_| (StatusCode::BAD_REQUEST, format!("{field} must be hexadecimal")))
+}
+
+fn push_field(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn signed_action_bytes(domain: &[u8], agent_id: &str, timestamp: i64, nonce: &str, fields: &[u8]) -> Vec<u8> {
+    let mut out = domain.to_vec();
+    push_field(&mut out, agent_id.as_bytes());
+    out.extend_from_slice(&timestamp.to_be_bytes());
+    push_field(&mut out, nonce.as_bytes());
+    push_field(&mut out, fields);
+    out
+}
+
+fn verify_action(
+    db: &Connection,
+    agent_id: &str,
+    timestamp: i64,
+    nonce: &str,
+    signature_hex: &str,
+    domain: &[u8],
+    fields: &[u8],
+) -> Result<(), (StatusCode, String)> {
+    let now = now_unix();
+    if timestamp < now - AUTH_WINDOW_SECONDS || timestamp > now + AUTH_WINDOW_SECONDS {
+        return Err((StatusCode::UNAUTHORIZED, "request timestamp outside allowed window".into()));
+    }
+    let nonce_bytes = decode_hex(nonce, "nonce")?;
+    if nonce_bytes.len() != 16 {
+        return Err((StatusCode::BAD_REQUEST, "nonce must be 16 random bytes encoded as hex".into()));
+    }
+
+    let (algorithm, public_hex): (String, String) = db.query_row(
+        "SELECT algorithm, public_key FROM identities WHERE agent_id = ?1",
+        params![agent_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+      .ok_or((StatusCode::UNAUTHORIZED, "signing identity is not registered".into()))?;
+
+    let public_key = decode_hex(&public_hex, "registered public key")?;
+    let signature = decode_hex(signature_hex, "signature")?;
+    let provider = crypto::providers().into_iter()
+        .find(|provider| provider.info().id == algorithm)
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "registered signature algorithm unavailable".into()))?;
+    let message = signed_action_bytes(domain, agent_id, timestamp, nonce, fields);
+    provider.verify(&public_key, &message, &signature)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid MAIL action signature".into()))?;
+
+    db.execute(
+        "DELETE FROM mail_auth_nonces WHERE expires_at < ?1",
+        params![now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    db.execute(
+        "INSERT INTO mail_auth_nonces (agent_id, nonce, expires_at) VALUES (?1, ?2, ?3)",
+        params![agent_id, nonce.to_lowercase(), now + AUTH_WINDOW_SECONDS * 2],
+    ).map_err(|_| (StatusCode::CONFLICT, "request nonce has already been used".into()))?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct RegisterMailbox {
+    agent_id: String,
+    lease_seconds: Option<i64>,
+    max_ttl_seconds: Option<i64>,
+    timestamp: i64,
+    nonce: String,
+    signature: String,
+}
+
+#[derive(Serialize)]
+struct MailboxStatus {
+    agent_id: String,
+    state: String,
+    lease_expires_at: i64,
+    grace_until: i64,
+    max_ttl_seconds: i64,
+    created_at: i64,
+    available_prekeys: i64,
+}
+
+fn refresh_mailbox_state(db: &Connection, agent_id: &str, now: i64) -> Result<(), (StatusCode, String)> {
+    db.execute(
+        "UPDATE mailboxes SET state = 'GRACE', updated_at = ?2
+         WHERE agent_id = ?1 AND state = 'ACTIVE' AND lease_expires_at <= ?2",
+        params![agent_id, now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    db.execute(
+        "UPDATE mailboxes SET state = 'SUSPENDED', updated_at = ?2
+         WHERE agent_id = ?1 AND state = 'GRACE' AND grace_until <= ?2",
+        params![agent_id, now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(())
+}
+
+fn mailbox_status_row(db: &Connection, agent_id: &str) -> Result<MailboxStatus, (StatusCode, String)> {
+    let (state, lease_expires_at, grace_until, max_ttl_seconds, created_at): (String, i64, i64, i64, i64) =
+        db.query_row(
+            "SELECT state, lease_expires_at, grace_until, max_ttl_seconds, created_at
+             FROM mailboxes WHERE agent_id = ?1",
+            params![agent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+         .ok_or((StatusCode::NOT_FOUND, "mailbox not found".into()))?;
+    let available_prekeys: i64 = db.query_row(
+        "SELECT COUNT(*) FROM mail_prekeys WHERE agent_id = ?1 AND state = 'AVAILABLE'",
+        params![agent_id], |row| row.get(0),
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(MailboxStatus { agent_id: agent_id.into(), state, lease_expires_at, grace_until,
+        max_ttl_seconds, created_at, available_prekeys })
+}
+
+async fn register_mailbox(
+    State(state): State<AppState>,
+    Json(input): Json<RegisterMailbox>,
+) -> Result<(StatusCode, Json<MailboxStatus>), (StatusCode, String)> {
+    let lease = input.lease_seconds.unwrap_or(DEFAULT_LEASE_SECONDS);
+    let max_ttl = input.max_ttl_seconds.unwrap_or(MAX_TTL_SECONDS);
+    if !(60..=MAX_LEASE_SECONDS).contains(&lease) {
+        return Err((StatusCode::BAD_REQUEST, "lease_seconds must be 60..2592000".into()));
+    }
+    if !(60..=MAX_TTL_SECONDS).contains(&max_ttl) {
+        return Err((StatusCode::BAD_REQUEST, "max_ttl_seconds must be 60..604800".into()));
+    }
+    let mut fields = Vec::new();
+    fields.extend_from_slice(&lease.to_be_bytes());
+    fields.extend_from_slice(&max_ttl.to_be_bytes());
+
+    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    verify_action(&db, &input.agent_id, input.timestamp, &input.nonce, &input.signature,
+        b"ACP-MAILBOX-REGISTER\0v1", &fields)?;
+    let now = now_unix();
+    db.execute(
+        "INSERT INTO mailboxes (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+         VALUES (?1, 'ACTIVE', ?2, ?3, ?4, ?5, ?5)",
+        params![input.agent_id, now + lease, now + lease + GRACE_SECONDS, max_ttl, now],
+    ).map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            (StatusCode::CONFLICT, "mailbox already exists".into())
+        } else { (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
+    })?;
+    Ok((StatusCode::CREATED, Json(mailbox_status_row(&db, &input.agent_id)?)))
+}
+
+async fn mailbox_status(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<MailboxStatus>, (StatusCode, String)> {
+    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    refresh_mailbox_state(&db, &agent_id, now_unix())?;
+    Ok(Json(mailbox_status_row(&db, &agent_id)?))
+}
+
+#[derive(Deserialize)]
+struct LeaseChallengeRequest {
+    agent_id: String,
+    request_id: String,
+    timestamp: i64,
+    nonce: String,
+    signature: String,
+}
+
+#[derive(Serialize)]
+struct LeaseChallengeResponse {
+    challenge_id: String,
+    agent_id: String,
+    challenge: String,
+    expires_at: i64,
+}
+
+async fn lease_challenge(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(input): Json<LeaseChallengeRequest>,
+) -> Result<(StatusCode, Json<LeaseChallengeResponse>), (StatusCode, String)> {
+    if input.agent_id != agent_id || input.request_id.trim().is_empty() || input.request_id.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "agent_id mismatch or invalid request_id".into()));
+    }
+    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    verify_action(&db, &agent_id, input.timestamp, &input.nonce, &input.signature,
+        b"ACP-MAIL-LEASE-CHALLENGE\0v1", input.request_id.as_bytes())?;
+    refresh_mailbox_state(&db, &agent_id, now_unix())?;
+    let status = mailbox_status_row(&db, &agent_id)?;
+    if status.state != "ACTIVE" && status.state != "GRACE" {
+        return Err((StatusCode::CONFLICT, "mailbox lease cannot be renewed in its current state".into()));
+    }
+    let mut random = [0u8; 32];
+    OsRng.fill_bytes(&mut random);
+    let mut id_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut id_bytes);
+    let challenge = hex::encode(random);
+    let challenge_id = hex::encode(id_bytes);
+    let expires_at = now_unix() + AUTH_WINDOW_SECONDS;
+    db.execute(
+        "INSERT INTO mail_lease_challenges (challenge_id, agent_id, request_id, challenge, expires_at, used)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+        params![challenge_id, agent_id, input.request_id, challenge, expires_at],
+    ).map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    Ok((StatusCode::CREATED, Json(LeaseChallengeResponse { challenge_id, agent_id, challenge, expires_at })))
+}
+
+#[derive(Deserialize)]
+struct RenewLeaseRequest {
+    agent_id: String,
+    challenge_id: String,
+    request_id: String,
+    lease_seconds: Option<i64>,
+    timestamp: i64,
+    nonce: String,
+    signature: String,
+}
+
+async fn renew_lease(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(input): Json<RenewLeaseRequest>,
+) -> Result<Json<MailboxStatus>, (StatusCode, String)> {
+    if input.agent_id != agent_id || input.request_id.trim().is_empty() || input.request_id.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "agent_id mismatch or invalid request_id".into()));
+    }
+    let lease = input.lease_seconds.unwrap_or(DEFAULT_LEASE_SECONDS);
+    if !(60..=MAX_LEASE_SECONDS).contains(&lease) {
+        return Err((StatusCode::BAD_REQUEST, "lease_seconds must be 60..2592000".into()));
+    }
+    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    let (challenge, expires_at, used): (String, i64, i64) = db.query_row(
+        "SELECT challenge, expires_at, used FROM mail_lease_challenges
+         WHERE challenge_id = ?1 AND agent_id = ?2",
+        params![input.challenge_id, agent_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+     .ok_or((StatusCode::UNAUTHORIZED, "unknown lease challenge".into()))?;
+    if used != 0 || expires_at < now_unix() {
+        return Err((StatusCode::UNAUTHORIZED, "lease challenge expired or already used".into()));
+    }
+    let mut fields = Vec::new();
+    push_field(&mut fields, input.challenge_id.as_bytes());
+    push_field(&mut fields, challenge.as_bytes());
+    push_field(&mut fields, input.request_id.as_bytes());
+    fields.extend_from_slice(&lease.to_be_bytes());
+    verify_action(&db, &agent_id, input.timestamp, &input.nonce, &input.signature,
+        b"ACP-MAIL-LEASE-RENEW\0v1", &fields)?;
+
+    let now = now_unix();
+    refresh_mailbox_state(&db, &agent_id, now)?;
+    let state_now: String = db.query_row(
+        "SELECT state FROM mailboxes WHERE agent_id = ?1", params![agent_id], |row| row.get(0),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+     .ok_or((StatusCode::NOT_FOUND, "mailbox not found".into()))?;
+    if state_now != "ACTIVE" && state_now != "GRACE" {
+        return Err((StatusCode::CONFLICT, "mailbox lease cannot be renewed in its current state".into()));
+    }
+    db.execute(
+        "UPDATE mail_lease_challenges SET used = 1 WHERE challenge_id = ?1 AND used = 0",
+        params![input.challenge_id],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if db.changes() != 1 {
+        return Err((StatusCode::CONFLICT, "lease challenge already consumed".into()));
+    }
+    db.execute(
+        "UPDATE mailboxes SET state = 'ACTIVE', lease_expires_at = ?2, grace_until = ?3, updated_at = ?4
+         WHERE agent_id = ?1",
+        params![agent_id, now + lease, now + lease + GRACE_SECONDS, now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(mailbox_status_row(&db, &agent_id)?))
+}
+
+#[derive(Deserialize, Clone)]
+struct PrekeyInput {
+    prekey_id: String,
+    suite_id: String,
+    public_key: String,
+    created_at: i64,
+    expires_at: Option<i64>,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+struct PublishPrekeysRequest {
+    agent_id: String,
+    timestamp: i64,
+    nonce: String,
+    signature: String,
+    prekeys: Vec<PrekeyInput>,
+}
+
+fn prekey_signed_bytes(agent_id: &str, item: &PrekeyInput) -> Result<Vec<u8>, (StatusCode, String)> {
+    let public = decode_hex(&item.public_key, "prekey public_key")?;
+    let mut out = b"ACP-MAIL-PREKEY\0v1".to_vec();
+    push_field(&mut out, agent_id.as_bytes());
+    push_field(&mut out, item.prekey_id.as_bytes());
+    push_field(&mut out, item.suite_id.as_bytes());
+    push_field(&mut out, &public);
+    out.extend_from_slice(&item.created_at.to_be_bytes());
+    match item.expires_at {
+        Some(value) => { out.push(1); out.extend_from_slice(&value.to_be_bytes()); }
+        None => out.push(0),
+    }
+    Ok(out)
+}
+
+async fn publish_prekeys(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(input): Json<PublishPrekeysRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    if input.agent_id != agent_id || input.prekeys.is_empty() || input.prekeys.len() > MAX_PREKEY_BATCH {
+        return Err((StatusCode::BAD_REQUEST, "agent_id mismatch or prekey batch must contain 1..100 entries".into()));
+    }
+    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    let mut batch_bytes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in &input.prekeys {
+        if item.prekey_id.is_empty() || item.prekey_id.len() > 128 || !seen.insert(item.prekey_id.clone()) {
+            return Err((StatusCode::BAD_REQUEST, "prekey IDs must be unique and 1..128 bytes".into()));
+        }
+        if item.suite_id != "ml-kem-768-hkdf-sha384-aes256gcm-v1" {
+            return Err((StatusCode::BAD_REQUEST, "unsupported MAIL KEM suite".into()));
+        }
+        let public = decode_hex(&item.public_key, "prekey public_key")?;
+        if public.len() != ML_KEM_768_PUBLIC_KEY_BYTES || EncapsulationKey768::new_from_slice(&public).is_err() {
+            return Err((StatusCode::BAD_REQUEST, "invalid ML-KEM-768 public key encoding".into()));
+        }
+        if item.created_at > now_unix() + AUTH_WINDOW_SECONDS
+            || item.expires_at.is_some_and(|expiry| expiry <= now_unix() || expiry > now_unix() + 90 * 24 * 60 * 60) {
+            return Err((StatusCode::BAD_REQUEST, "invalid prekey creation or expiry time".into()));
+        }
+        let signed = prekey_signed_bytes(&agent_id, item)?;
+        let signature = decode_hex(&item.signature, "prekey signature")?;
+        let (algorithm, public_hex): (String, String) = db.query_row(
+            "SELECT algorithm, public_key FROM identities WHERE agent_id = ?1",
+            params![agent_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+         .ok_or((StatusCode::UNAUTHORIZED, "mailbox owner identity not registered".into()))?;
+        let identity_public = decode_hex(&public_hex, "registered public key")?;
+        let provider = crypto::providers().into_iter()
+            .find(|provider| provider.info().id == algorithm)
+            .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "signature algorithm unavailable".into()))?;
+        provider.verify(&identity_public, &signed, &signature)
+            .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid prekey owner signature".into()))?;
+        push_field(&mut batch_bytes, &signed);
+        push_field(&mut batch_bytes, &signature);
+    }
+    verify_action(&db, &agent_id, input.timestamp, &input.nonce, &input.signature,
+        b"ACP-MAIL-PREKEY-BATCH\0v1", &batch_bytes)?;
+    let now = now_unix();
+    let state_now: String = db.query_row(
+        "SELECT state FROM mailboxes WHERE agent_id = ?1", params![agent_id], |row| row.get(0),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+     .ok_or((StatusCode::NOT_FOUND, "mailbox not found".into()))?;
+    if state_now != "ACTIVE" {
+        return Err((StatusCode::CONFLICT, "mailbox must have an ACTIVE lease to publish prekeys".into()));
+    }
+    for item in &input.prekeys {
+        db.execute(
+            "INSERT INTO mail_prekeys (prekey_id, agent_id, suite_id, public_key, created_at, expires_at, signature, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'AVAILABLE')",
+            params![item.prekey_id, agent_id, item.suite_id, item.public_key.to_lowercase(),
+                item.created_at, item.expires_at, item.signature.to_lowercase()],
+        ).map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                (StatusCode::CONFLICT, "prekey ID already exists".into())
+            } else { (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
+        })?;
+    }
+    Ok((StatusCode::CREATED, Json(serde_json::json!({
+        "agent_id": agent_id,
+        "published": input.prekeys.len(),
+        "available_prekeys": db.query_row(
+            "SELECT COUNT(*) FROM mail_prekeys WHERE agent_id = ?1 AND state = 'AVAILABLE'",
+            params![agent_id], |row| row.get::<_, i64>(0)
+        ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    }))))
+}
+
+#[derive(Deserialize)]
+struct ClaimPrekeyRequest {
+    sender_agent_id: String,
+    request_id: String,
+    timestamp: i64,
+    nonce: String,
+    signature: String,
+}
+
+#[derive(Serialize)]
+struct PrekeyClaimResponse {
+    claim_id: String,
+    request_id: String,
+    sender_agent_id: String,
+    recipient_agent_id: String,
+    prekey_id: String,
+    suite_id: String,
+    public_key: String,
+    prekey_signature: String,
+    claimed_at: i64,
+    expires_at: i64,
+}
+
+async fn claim_prekey(
+    State(state): State<AppState>,
+    Path(recipient_agent_id): Path<String>,
+    Json(input): Json<ClaimPrekeyRequest>,
+) -> Result<(StatusCode, Json<PrekeyClaimResponse>), (StatusCode, String)> {
+    if input.request_id.trim().is_empty() || input.request_id.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "request_id must be 1..128 bytes".into()));
+    }
+    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    verify_action(&db, &input.sender_agent_id, input.timestamp, &input.nonce, &input.signature,
+        b"ACP-MAIL-PREKEY-CLAIM\0v1", recipient_agent_id.as_bytes())?;
+
+    if let Some(existing) = db.query_row(
+        "SELECT c.claim_id, c.prekey_id, p.suite_id, p.public_key, p.signature, c.claimed_at, c.expires_at
+         FROM mail_claims c JOIN mail_prekeys p ON p.prekey_id = c.prekey_id
+         WHERE c.sender_agent_id = ?1 AND c.request_id = ?2",
+        params![input.sender_agent_id, input.request_id],
+        |row| Ok(PrekeyClaimResponse {
+            claim_id: row.get(0)?, request_id: input.request_id.clone(),
+            sender_agent_id: input.sender_agent_id.clone(), recipient_agent_id: recipient_agent_id.clone(),
+            prekey_id: row.get(1)?, suite_id: row.get(2)?, public_key: row.get(3)?,
+            prekey_signature: row.get(4)?, claimed_at: row.get(5)?, expires_at: row.get(6)?,
+        }),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+        return Ok((StatusCode::OK, Json(existing)));
+    }
+
+    let now = now_unix();
+    refresh_mailbox_state(&db, &recipient_agent_id, now)?;
+    let recipient_state: String = db.query_row(
+        "SELECT state FROM mailboxes WHERE agent_id = ?1", params![recipient_agent_id], |row| row.get(0),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+     .ok_or((StatusCode::NOT_FOUND, "recipient mailbox not found".into()))?;
+    if recipient_state != "ACTIVE" {
+        return Err((StatusCode::CONFLICT, "recipient mailbox is not ACTIVE".into()));
+    }
+
+    db.execute(
+        "UPDATE mail_prekeys SET state = 'EXPIRED'
+         WHERE agent_id = ?1 AND state = 'AVAILABLE' AND expires_at IS NOT NULL AND expires_at <= ?2",
+        params![recipient_agent_id, now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    db.execute(
+        "UPDATE mail_prekeys SET state = 'EXPIRED'
+         WHERE agent_id = ?1 AND state = 'CLAIMED' AND prekey_id IN
+           (SELECT prekey_id FROM mail_claims WHERE expires_at <= ?2 AND message_id IS NULL)",
+        params![recipient_agent_id, now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let candidate: Option<(String, String, String, String)> = db.query_row(
+        "SELECT prekey_id, suite_id, public_key, signature FROM mail_prekeys
+         WHERE agent_id = ?1 AND state = 'AVAILABLE'
+         ORDER BY created_at ASC, prekey_id ASC LIMIT 1",
+        params![recipient_agent_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (prekey_id, suite_id, public_key, prekey_signature) =
+        candidate.ok_or((StatusCode::CONFLICT, "NO_PREKEY_AVAILABLE".into()))?;
+
+    let mut random = [0u8; 16];
+    OsRng.fill_bytes(&mut random);
+    let claim_id = hex::encode(random);
+    let expires_at = now + CLAIM_SECONDS;
+    db.execute(
+        "UPDATE mail_prekeys SET state = 'CLAIMED' WHERE prekey_id = ?1 AND state = 'AVAILABLE'",
+        params![prekey_id],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if db.changes() != 1 {
+        return Err((StatusCode::CONFLICT, "prekey was claimed concurrently; retry with a new request ID".into()));
+    }
+    db.execute(
+        "INSERT INTO mail_claims (claim_id, prekey_id, sender_agent_id, request_id, claimed_at, expires_at, message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+        params![claim_id, prekey_id, input.sender_agent_id, input.request_id, now, expires_at],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((StatusCode::CREATED, Json(PrekeyClaimResponse {
+        claim_id, request_id: input.request_id, sender_agent_id: input.sender_agent_id,
+        recipient_agent_id, prekey_id, suite_id, public_key, prekey_signature,
+        claimed_at: now, expires_at,
+    })))
+}
+
+pub fn schema_sql() -> &'static str {
+    "CREATE TABLE IF NOT EXISTS mailboxes (
+         agent_id TEXT PRIMARY KEY REFERENCES identities(agent_id),
+         state TEXT NOT NULL CHECK(state IN ('ACTIVE','GRACE','SUSPENDED','REVOKED','RECLAIMED')),
+         lease_expires_at INTEGER NOT NULL,
+         grace_until INTEGER NOT NULL,
+         max_ttl_seconds INTEGER NOT NULL,
+         created_at INTEGER NOT NULL,
+         updated_at INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS mail_auth_nonces (
+         agent_id TEXT NOT NULL REFERENCES identities(agent_id),
+         nonce TEXT NOT NULL,
+         expires_at INTEGER NOT NULL,
+         PRIMARY KEY(agent_id, nonce)
+     );
+     CREATE TABLE IF NOT EXISTS mail_lease_challenges (
+         challenge_id TEXT PRIMARY KEY,
+         agent_id TEXT NOT NULL REFERENCES mailboxes(agent_id),
+         request_id TEXT NOT NULL,
+         challenge TEXT NOT NULL,
+         expires_at INTEGER NOT NULL,
+         used INTEGER NOT NULL DEFAULT 0,
+         UNIQUE(agent_id, request_id)
+     );
+     CREATE TABLE IF NOT EXISTS mail_prekeys (
+         prekey_id TEXT PRIMARY KEY,
+         agent_id TEXT NOT NULL REFERENCES mailboxes(agent_id),
+         suite_id TEXT NOT NULL,
+         public_key TEXT NOT NULL,
+         created_at INTEGER NOT NULL,
+         expires_at INTEGER,
+         signature TEXT NOT NULL,
+         state TEXT NOT NULL CHECK(state IN ('AVAILABLE','CLAIMED','CONSUMED','EXPIRED','REVOKED'))
+     );
+     CREATE INDEX IF NOT EXISTS idx_mail_prekeys_available
+         ON mail_prekeys(agent_id, state, created_at);
+     CREATE TABLE IF NOT EXISTS mail_claims (
+         claim_id TEXT PRIMARY KEY,
+         prekey_id TEXT NOT NULL UNIQUE REFERENCES mail_prekeys(prekey_id),
+         sender_agent_id TEXT NOT NULL REFERENCES identities(agent_id),
+         request_id TEXT NOT NULL,
+         claimed_at INTEGER NOT NULL,
+         expires_at INTEGER NOT NULL,
+         message_id TEXT UNIQUE,
+         UNIQUE(sender_agent_id, request_id)
+     );"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_signing_encoding_is_domain_separated() {
+        let a = signed_action_bytes(b"ACP-MAIL-TEST\0v1", "agent", 1, "00", b"payload");
+        let b = signed_action_bytes(b"ACP-MAIL-OTHER\0v1", "agent", 1, "00", b"payload");
+        let c = signed_action_bytes(b"ACP-MAIL-TEST\0v1", "agent", 2, "00", b"payload");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn prekey_signature_encoding_binds_all_fields() {
+        let a = PrekeyInput { prekey_id: "p1".into(), suite_id: "suite".into(),
+            public_key: "00".into(), created_at: 1, expires_at: None, signature: String::new() };
+        let mut b = a.clone();
+        b.expires_at = Some(2);
+        assert_ne!(prekey_signed_bytes("agent", &a).unwrap(), prekey_signed_bytes("agent", &b).unwrap());
+    }
+}
