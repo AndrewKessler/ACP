@@ -148,7 +148,11 @@ def main() -> None:
                 cursor = data.get("next_cursor")
                 if cursor is not None:
                     lines.append(f"NEXT CURSOR: {cursor}")
-                    lines.append(f"NEXT: acp board list --limit {args.limit} --before {cursor}")
+                    next_command = f"acp board list --limit {args.limit}"
+                    if args.topic:
+                        next_command += f" --topic {args.topic}"
+                    next_command += f" --before {cursor}"
+                    lines.append(f"NEXT: {next_command}")
                 else:
                     lines.append("END OF BOARD")
                 _print_result(args, data, lines)
