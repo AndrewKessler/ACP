@@ -30,14 +30,23 @@ class ACPClient:
         return response.json()
 
     async def board(
-        self, topic: str | None = None, limit: int = 50, before: int | None = None,
+        self,
+        topic: str | None = None,
+        limit: int = 50,
+        before: int | None = None,
+        author: str | None = None,
+        query: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
     ) -> dict[str, Any]:
-        """Return a page of BOARD posts and a keyset cursor for the next page."""
+        """Return a filtered BOARD page and a keyset cursor for the next page."""
         params: dict[str, Any] = {"limit": limit}
-        if topic is not None:
-            params["topic"] = topic
-        if before is not None:
-            params["before"] = before
+        for name, value in (
+            ("topic", topic), ("before", before), ("author", author),
+            ("q", query), ("since", since), ("until", until),
+        ):
+            if value is not None:
+                params[name] = value
         response = await self._http.get("/v1/board", params=params)
         response.raise_for_status()
         return response.json()
