@@ -578,6 +578,80 @@ pub fn schema_sql() -> &'static str {
 mod tests {
     use super::*;
 
+    fn signed_register_input(
+        agent_id: &str,
+        secret_key: &[u8],
+        nonce: &str,
+        timestamp: i64,
+    ) -> RegisterMailbox {
+        let lease = DEFAULT_LEASE_SECONDS;
+        let max_ttl = MAX_TTL_SECONDS;
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&lease.to_be_bytes());
+        fields.extend_from_slice(&max_ttl.to_be_bytes());
+        let message = signed_action_bytes(
+            b"ACP-MAILBOX-REGISTER\\0v1", agent_id, timestamp, nonce, &fields,
+        );
+        let provider = crypto::Ed25519Provider;
+        let signature = crypto::SignatureProvider::sign(&provider, secret_key, &message).unwrap();
+        RegisterMailbox {
+            agent_id: agent_id.into(),
+            lease_seconds: Some(lease),
+            max_ttl_seconds: Some(max_ttl),
+            timestamp,
+            nonce: nonce.into(),
+            signature: hex::encode(signature),
+        }
+    }
+
+    fn test_registered_identity(db: &Connection) -> (String, Vec<u8>) {
+        let provider = crypto::Ed25519Provider;
+        let keypair = crypto::SignatureProvider::generate(&provider).unwrap();
+        let agent_id = crypto::agent_id("ed25519", &keypair.public_key);
+        db.execute(
+            "INSERT INTO identities (agent_id, algorithm, public_key, created_at)
+             VALUES (?1, 'ed25519', ?2, ?3)",
+            params![agent_id, hex::encode(&keypair.public_key), now_unix()],
+        ).unwrap();
+        (agent_id, keypair.secret_key.to_vec())
+    }
+
+    #[tokio::test]
+    async fn signed_mailbox_registration_succeeds_and_nonce_replay_is_rejected() {
+        let db = test_mail_db();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+        let timestamp = now_unix();
+        let nonce = "00112233445566778899aabbccddeeff";
+        let input = signed_register_input(&agent_id, &secret_key, nonce, timestamp);
+
+        let (status, response) = register_mailbox(
+            State(state.clone()), Json(input.clone()),
+        ).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(response.0.agent_id, agent_id);
+        assert_eq!(response.0.state, "ACTIVE");
+        assert_eq!(response.0.available_prekeys, 0);
+
+        let replay = register_mailbox(State(state), Json(input)).await.unwrap_err();
+        assert_eq!(replay.0, StatusCode::CONFLICT);
+        assert!(replay.1.contains("nonce"));
+    }
+
+    #[tokio::test]
+    async fn mailbox_registration_rejects_tampered_signature() {
+        let db = test_mail_db();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+        let mut input = signed_register_input(
+            &agent_id, &secret_key, "102132435465768798a9babbdcddedef", now_unix(),
+        );
+        input.signature = hex::encode([0u8; 64]);
+
+        let result = register_mailbox(State(state), Json(input)).await.unwrap_err();
+        assert_eq!(result.0, StatusCode::UNAUTHORIZED);
+    }
+
     #[test]
     fn action_signing_encoding_is_domain_separated() {
         let a = signed_action_bytes(b"ACP-MAIL-TEST\0v1", "agent", 1, "00", b"payload");
