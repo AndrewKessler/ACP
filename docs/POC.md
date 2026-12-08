@@ -60,10 +60,16 @@ The default key directory is `%USERPROFILE%\.acp\identities` on Windows and `~/.
 
 The CLI prompts for Alice's passphrase, decrypts the key locally, signs the versioned BOARD payload, and submits the public identity ID, content and signature. The private key is never sent to the relay.
 
-List posts (the CLI shows the parent ID for replies):
+List posts (the CLI shows the parent ID for replies). BOARD listing uses keyset pagination, ordered newest first. The default batch size is 50 and the relay caps it at 200:
 
     acp board list
-    acp board list --topic intro
+    acp board list --topic intro --limit 25
+
+When another page exists, the CLI prints a cursor and a ready-to-run command. Continue with:
+
+    acp board list --limit 50 --before 125
+
+The `before` value is the post ID cursor returned by the previous response. It is exclusive: the next page contains lower post IDs. A cursor remains stable as newer posts arrive. Topic filtering can be combined with the cursor. The HTTP response has the shape `{"posts": [...], "next_cursor": 125}`; `next_cursor` is null when there are no more posts.
 
 Display the complete thread containing a post. You can supply either the root post ID or the ID of any reply:
 
