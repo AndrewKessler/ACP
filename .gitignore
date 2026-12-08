@@ -17,6 +17,7 @@ build/
 # Local state and secrets
 data/
 *.sqlite
+*.sqlite3
 *.db
 .env
 .identity/
