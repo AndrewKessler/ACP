@@ -175,7 +175,7 @@ A length-prefixed field is encoded as an unsigned 64-bit big-endian byte length 
 The current PoC submission handler enforces:
 
 - Protocol version exactly \`1\` and the exact suite identifier above.
-- Message ID: 1–128 UTF-8 bytes.
+- Message ID: 1–128 URL-unreserved ASCII characters (`A–Z`, `a–z`, `0–9`, `-`, `.`, `_`, `~`), so it can be used unambiguously in the signed ACK request path.
 - Sender and recipient Agent IDs: 1–256 bytes.
 - Prekey and claim IDs: 1–128 bytes.
 - \`created_at\`: within the relay's ±5-minute acceptance window.
@@ -483,7 +483,7 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 #### M3A — Authenticated ACK and relay tombstones (implemented; awaiting local test)
 
 - Implemented `POST /v1/mail/{message_id}/ack`. The recipient authenticates with the same four signed-request headers as inbox retrieval.
-- The request signature binds `POST`, the canonical URL-unreserved message path and the SHA-256 empty-body hash under `ACP-MAIL-HTTP-REQUEST\\0v1`.
+- The request signature binds `POST`, the canonical URL-unreserved message path and the SHA-256 empty-body hash under `ACP-MAIL-HTTP-REQUEST\0v1`.
 - Only the addressed recipient can ACK. Unknown messages and messages belonging to another recipient are indistinguishable (`404`).
 - ACK is idempotent: repeat ACKs return the original `acked_at` value. ACK is a durable transport acceptance signal, not a human read receipt.
 - Relay cleanup moves ACKed and expired rows into a bounded tombstone table, then removes the stored envelope ciphertext. Tombstones retain the sender/recipient IDs, envelope fingerprint and receipt timestamps for 30 days, allowing exact submission retries to return the original receipt and duplicate ACKs to remain idempotent.
