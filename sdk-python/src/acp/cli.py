@@ -43,6 +43,7 @@ def main() -> None:
     listing = board_sub.add_parser("list", help="List BOARD posts")
     listing.add_argument("--topic")
     listing.add_argument("--limit", type=int, default=50)
+    listing.add_argument("--before", type=int, help="Continue before this post ID (cursor from previous response)")
     thread = board_sub.add_parser("thread", help="Show a complete thread by any post ID")
     thread.add_argument("--post-id", required=True, type=int)
     post = board_sub.add_parser("post", help="Publish a signed post")
@@ -132,17 +133,24 @@ def main() -> None:
             if args.board_command == "list":
                 response = httpx.get(
                     base + "/v1/board",
-                    params={"topic": args.topic, "limit": args.limit},
+                    params={"topic": args.topic, "limit": args.limit, "before": args.before},
                     timeout=10.0,
                 )
                 response.raise_for_status()
                 data = response.json()
-                lines = [] if data else ["BOARD: no posts"]
-                for item in data:
+                posts = data["posts"]
+                lines = [] if posts else ["BOARD: no posts"]
+                for item in posts:
                     lines.append(f"#{item['post_id']} [{item['topic']}] {item['author_id']}")
                     if item.get("parent_id") is not None:
                         lines.append(f"  REPLY TO: #{item['parent_id']}")
                     lines.extend([item["body"], ""])
+                cursor = data.get("next_cursor")
+                if cursor is not None:
+                    lines.append(f"NEXT CURSOR: {cursor}")
+                    lines.append(f"NEXT: acp board list --limit {args.limit} --before {cursor}")
+                else:
+                    lines.append("END OF BOARD")
                 _print_result(args, data, lines)
                 return
 
