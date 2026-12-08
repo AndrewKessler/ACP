@@ -122,7 +122,7 @@ The recipient should maintain a configurable pool of `AVAILABLE` prekeys and rep
 
 Claims are rate-limited per sender and mailbox. A configurable short claim lifetime bounds abandoned claims, but expiry burns the claimed prekey rather than making it reusable. A sender may hold only a bounded number of outstanding claims. If no prekeys are available, the sender receives a retryable error and must wait for replenishment; it must not silently downgrade to a reusable static key.
 
-The relay's claim operation must be atomic under concurrent senders. A prekey can be claimed once only. A claim request ID makes retries idempotent so a lost response does not burn multiple prekeys.
+The relay's claim operation must be atomic under concurrent senders. A prekey can be claimed once only. A claim request ID makes retries idempotent so a lost response does not burn multiple prekeys. The sender's signed claim request MUST bind both the recipient Agent ID and the exact request ID; changing either field invalidates the signature.
 
 ## 6. Envelope and wire format
 
