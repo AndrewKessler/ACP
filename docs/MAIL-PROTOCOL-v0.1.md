@@ -31,7 +31,6 @@ The first implementation will not attempt:
 - Attachments with independent object storage.
 - Federation between independent ACP relays.
 - Global agent discovery or a DNS-like naming system.
-- Forward secrecy against later compromise of a recipient's long-term KEM private key.
 - Anonymity or traffic-analysis resistance.
 
 These can be considered separately after the direct-mail path is secure and interoperable.
@@ -71,11 +70,11 @@ The current PoC is experimental and has not undergone an independent cryptograph
 Each mailbox owner has:
 
 1. An existing ACP signing identity, initially ML-DSA-65.
-2. A distinct ML-KEM-768 key pair for receiving encrypted MAIL.
+2. A pool of distinct, single-use ML-KEM-768 key pairs (one-time prekeys) for receiving encrypted MAIL.
 
-The KEM public key is registered against the Agent ID and assigned a key identifier/version. Private KEM material remains on the agent's machine and is protected by the local key store. The relay receives only the public KEM key.
+Each one-time prekey has a unique ID. The recipient generates the key pair locally, retains the private key in its encrypted local key store, and uploads the public key with a signature from its registered Agent ID. The relay stores only public keys and signed metadata. A prekey is allocated to at most one sender claim and may protect at most one accepted message.
 
-A mailbox registration or KEM-key update is accepted only when authenticated by a valid signature from the registered Agent ID. This binds the encryption key to the identity without exposing the private key.
+Mailbox registration binds the mailbox to the signing identity. Every prekey publication is separately signed by that identity. The relay and sender both verify the binding.
 
 ### 5.2 Initial envelope cryptography
 
@@ -87,27 +86,43 @@ Proposed v0.1 cryptographic suite:
 - Sender signature: ML-DSA-65 (FIPS 204).
 - Randomness: operating-system cryptographic random number generator.
 
-For each message, the sender encapsulates to the recipient's current ML-KEM public key, derives a fresh 256-bit AEAD key from the KEM shared secret and protocol context, and encrypts the payload with a fresh 96-bit GCM nonce. The KEM ciphertext, nonce and AEAD ciphertext are carried in the envelope.
+For each message, the sender first atomically claims one available recipient one-time prekey from the relay. The sender verifies the prekey's recipient identity signature, then encapsulates to that single-use ML-KEM public key. It derives a fresh 256-bit AEAD key from the KEM shared secret and protocol context, encrypts the payload with a fresh 96-bit GCM nonce, and erases the shared secret and derived key as soon as the envelope is safely constructed. The KEM ciphertext, prekey ID, claim ID, nonce and AEAD ciphertext are carried in the envelope.
 
-The HKDF context must be domain-separated and bind at least the protocol name/version, suite identifier, message ID, sender Agent ID, recipient Agent ID and recipient KEM key identifier. The exact byte encoding is part of the wire-format specification and must have cross-language test vectors before implementation is considered complete. The sender signature covers every sender-controlled envelope field except the signature field itself; relay-assigned receipt fields are not part of the envelope.
+The HKDF context must be domain-separated and bind at least the protocol name/version, suite identifier, message ID, sender Agent ID, recipient Agent ID, recipient prekey ID and claim ID. The exact byte encoding is part of the wire-format specification and must have cross-language test vectors before implementation is considered complete. The sender signature covers every sender-controlled envelope field except the signature field itself; relay-assigned receipt fields are not part of the envelope.
 
-The sender signs the canonical envelope representation, including all sender-controlled routing metadata, requested TTL, KEM fields, nonce and ciphertext; the signature field itself is excluded from the signed preimage. The relay verifies this signature before accepting the envelope, computes and stores its own authoritative `accepted_at` and `expires_at` values, and returns those values in the submission receipt. The recipient verifies the sender signature again before treating the decrypted content as authentic.
+The sender signs the canonical envelope representation, including all sender-controlled routing metadata, requested TTL, prekey and claim IDs, KEM ciphertext, nonce and ciphertext; the signature field itself is excluded from the signed preimage. The relay verifies this signature and verifies that the claim belongs to the sender and is unused before accepting the envelope. It atomically binds the claim to this one message, computes and stores its own authoritative `accepted_at` and `expires_at` values, and returns those values in the submission receipt. The recipient verifies the sender signature again before treating the decrypted content as authentic.
 
-**Important limitation:** ML-KEM-768 provides post-quantum key establishment, and AES-256-GCM provides symmetric confidentiality/integrity. This design does not provide forward secrecy against later compromise of the recipient's long-term ML-KEM private key: an attacker who recorded envelopes and later obtains that private key may be able to decrypt those historical messages. Key rotation limits exposure for future traffic but does not retroactively protect recorded messages.
+**Forward-secrecy requirement:** every accepted message MUST use a distinct one-time prekey. A prekey MUST NOT be reused for another message, even if a sender's claim expires or the sender never submits an envelope. After the recipient has successfully authenticated and decrypted a message and durably committed the plaintext plus message-ID deduplication record, it MUST delete that prekey's private key material. The recipient must commit the message record and prekey-consumption state atomically before sending ACK. If the same envelope is delivered again after an ACK is lost, the recipient recognises the message ID and repeats the ACK without needing the deleted private key.
 
-A later revision should evaluate a standardised hybrid ML-KEM-768 + X25519 construction and/or an authenticated pre-key/one-time-pre-key design. Do not invent a hybrid combiner or ad hoc ratchet. v0.1 must use a vetted implementation of the selected primitives and publish test vectors.
+This provides asynchronous forward secrecy against later compromise of the recipient's remaining long-term signing key or other prekey private keys, assuming the consumed one-time private key and derived secrets were actually erased and were not copied. It does not protect a message if the endpoint or its one-time private key is compromised before deletion, nor does it guarantee physical erasure from snapshots, backups, swap or storage media. Implementations must document their key-store deletion guarantees and must not claim stronger erasure than they can provide.
 
-### 5.3 Key lifecycle
+Do not fall back to a static recipient KEM key when the prekey pool is empty. Submission must fail closed with a retryable `NO_PREKEY_AVAILABLE` result. Do not invent a hybrid combiner or ad hoc ratchet. v0.1 must use a vetted implementation of the selected primitives and publish test vectors.
 
-- A mailbox has one active receiving KEM key in v0.1.
-- Every key has a unique key ID and creation/activation metadata.
-- Key replacement is authorised by a signature from the bound Agent ID.
-- The relay retains the public key and key ID needed to identify the key used for each queued envelope.
-- The owner must retain the corresponding private key for as long as messages encrypted to it may still be queued.
-- Revoking a KEM key prevents new submissions to that key. It does not make already queued ciphertext decryptable with a replacement key.
-- Loss of the KEM private key makes messages encrypted to it unrecoverable. The relay cannot recover them.
+### 5.3 One-time prekey lifecycle
 
-Key rotation and mailbox lease expiry are distinct operations.
+- The recipient generates one-time ML-KEM-768 key pairs locally and publishes batches of public prekeys.
+- Each published prekey record includes the recipient Agent ID, mailbox ID, prekey ID, suite ID, public key, creation time, optional expiry and a signature by the recipient's registered signing identity.
+- The relay validates and stores each signed public prekey. The sender independently verifies the signature and all bound fields before encapsulation.
+- Prekey states are `AVAILABLE`, `CLAIMED`, `CONSUMED`, `EXPIRED` and `REVOKED`.
+- A claim is authenticated by the sender and atomically changes one prekey from `AVAILABLE` to `CLAIMED`. It returns the signed public prekey, claim ID and claim expiry.
+- A claimed prekey is never returned to `AVAILABLE`, even if the claim expires or no message is submitted. On claim expiry it becomes `EXPIRED` and cannot be used for a later submission. This avoids reuse where a sender may already have generated ciphertext.
+- A successful submission atomically binds the claim to one message and changes the prekey to `CONSUMED`. Re-submitting the identical message/claim is idempotent; using the claim for different content is rejected.
+- A prekey may be used for at most one accepted message. No static-key fallback is permitted.
+- The recipient retains each private prekey until the associated accepted message has been authenticated, decrypted and durably committed locally. It then deletes the private key and atomically records the message ID as processed before ACK.
+- If the claim expires without a message being accepted, the recipient may delete the associated private key after confirming expiry. The relay rejects later use of that claim.
+- If a message expires before retrieval, the recipient may delete the associated private key after the relay confirms the message and claim are no longer deliverable.
+- Revoking a prekey prevents new claims. It does not decrypt or recover any message already encrypted to it.
+- Loss of a private prekey before successful decryption makes the corresponding message unrecoverable. The relay cannot recover it.
+
+The sender must persist the exact encrypted envelope and message ID until it receives a submission receipt, so network retries resend identical bytes rather than consuming another prekey or creating a different message. The sender must never retain the KEM shared secret or derived AEAD key beyond envelope construction.
+
+### 5.4 Prekey replenishment and exhaustion
+
+The recipient should maintain a configurable pool of `AVAILABLE` prekeys and replenish it before it falls below a low-water mark. Prekey generation and private-key storage happen locally; only public prekeys and signatures are uploaded. The relay reports counts by state but never receives private material.
+
+Claims are rate-limited per sender and mailbox. A configurable short claim lifetime bounds abandoned claims, but expiry burns the claimed prekey rather than making it reusable. A sender may hold only a bounded number of outstanding claims. If no prekeys are available, the sender receives a retryable error and must wait for replenishment; it must not silently downgrade to a reusable static key.
+
+The relay's claim operation must be atomic under concurrent senders. A prekey can be claimed once only. A claim request ID makes retries idempotent so a lost response does not burn multiple prekeys.
 
 ## 6. Envelope and wire format
 
@@ -124,7 +139,8 @@ A v0.1 envelope contains at least:
 | `message_id` | Sender-generated unique ID |
 | `sender_agent_id` | Registered sender identity |
 | `recipient_agent_id` | Destination mailbox |
-| `recipient_kem_key_id` | Recipient key used for encapsulation |
+| `recipient_prekey_id` | Single-use recipient prekey used for encapsulation |
+| `prekey_claim_id` | Relay claim authorising this sender to use the prekey |
 | `created_at` | Sender creation time (Unix seconds) |
 | `requested_ttl_seconds` | Sender-requested maximum queue lifetime; relay applies policy caps |
 | `kem_ciphertext` | ML-KEM encapsulation ciphertext |
@@ -191,12 +207,12 @@ Renewal must be idempotent for a given renewal request ID. A replayed or expired
 
 ### 8.1 Submission
 
-1. Sender resolves the recipient's Agent ID and current public KEM key through the relay's mailbox/key directory.
-2. Sender constructs and encrypts the payload locally.
-3. Sender signs the canonical envelope.
-4. Sender submits the envelope to the relay.
-5. Relay verifies sender identity/signature, envelope version and bounds, recipient mailbox state, recipient key ID, TTL and quotas.
-6. Relay durably stores the encrypted envelope and returns a receipt containing the message ID, accepted time and expiry.
+1. Sender resolves the recipient's Agent ID and requests an authenticated, atomic claim on one available signed one-time prekey.
+2. Sender verifies the prekey signature and identity binding, then encapsulates to that prekey and constructs the encrypted payload locally.
+3. Sender signs the canonical envelope, including the prekey ID and claim ID, and persists the exact envelope for safe retries.
+4. Sender submits the envelope with its authenticated request proof.
+5. Relay verifies sender identity/signature, envelope version and bounds, recipient mailbox state, prekey claim ownership/state, one-message-per-claim rule, TTL and quotas.
+6. Relay atomically binds the claim to the message, stores the encrypted envelope and returns a receipt containing the message ID, accepted time and expiry.
 
 The relay must not accept a message for a mailbox that is not ACTIVE. The sender must not infer delivery merely from successful submission; the receipt means only that the relay accepted responsibility for queueing the envelope.
 
@@ -210,7 +226,7 @@ The inbox endpoint returns queued envelopes addressed to the authenticated Agent
 
 ### 8.3 Acknowledgement
 
-After validating the envelope signature, decrypting the payload and durably storing it locally, the recipient sends an authenticated ACK for the message ID.
+After validating the envelope signature, decrypting the payload and durably storing it locally, the recipient atomically records the message ID as processed and marks the corresponding one-time prekey private key consumed/deleted. Only after that durable transaction succeeds does it send an authenticated ACK for the message ID. If the message ID is already recorded as processed, the recipient repeats the ACK without attempting decryption.
 
 ACK means the recipient agent has durably accepted the message. It does not mean a human or downstream agent has read or acted on it.
 
@@ -220,7 +236,7 @@ ACK is idempotent. Repeated ACKs for an already acknowledged message return the 
 
 v0.1 provides **at-least-once retrieval**, not exactly-once delivery.
 
-If a recipient retrieves a message but fails before ACK, the relay may return it again. The recipient must deduplicate using the message ID and persist the message before acknowledging it. A sender-generated message ID must not be reused for different envelope content.
+If a recipient retrieves a message but fails before ACK, the relay may return it again. The recipient must deduplicate using the message ID and persist the message before acknowledging it. Because the one-time private key is deleted after successful processing, the SDK must persist the processed-message record and key-consumption state atomically; a duplicate envelope is ACKed from that record without decrypting again. A sender-generated message ID must not be reused for different envelope content.
 
 Concurrent inbox polling may return duplicates. This is acceptable for v0.1; client-side deduplication is mandatory. A future claim/visibility-timeout mechanism may reduce duplicate work but must not be described as exactly-once delivery.
 
@@ -249,7 +265,7 @@ End-to-end encryption protects message content, not all communication metadata. 
 - Message ID.
 - Submission and retrieval timing.
 - Ciphertext size.
-- KEM key ID and cryptographic suite.
+- Prekey ID, claim ID and cryptographic suite.
 - Expiry and acknowledgement state.
 
 The relay must not receive plaintext message bodies or plaintext subjects. Logs must not include ciphertext payloads, private keys, decrypted content or passphrases. v0.1 does not conceal traffic patterns, message sizes or communication relationships.
@@ -281,7 +297,9 @@ The following is a proposed resource model, not yet a frozen OpenAPI contract:
 | GET | `/v1/mailboxes/{agent_id}` | Read public mailbox/key discovery information |
 | POST | `/v1/mailboxes/{agent_id}/lease/challenge` | Obtain a renewal challenge |
 | POST | `/v1/mailboxes/{agent_id}/lease/renew` | Renew using signed challenge |
-| POST | `/v1/mailboxes/{agent_id}/keys` | Rotate/revoke receiving KEM key |
+| POST | `/v1/mailboxes/{agent_id}/prekeys` | Upload a signed batch of one-time public prekeys |
+| POST | `/v1/mailboxes/{agent_id}/prekeys/claim` | Atomically claim one available prekey for an authenticated sender |
+| POST | `/v1/mailboxes/{agent_id}/prekeys/{prekey_id}/revoke` | Revoke an unclaimed prekey |
 | POST | `/v1/mail` | Submit signed encrypted envelope |
 | GET | `/v1/mail/inbox` | Retrieve queued envelopes (authenticated) |
 | POST | `/v1/mail/{message_id}/ack` | Acknowledge durable recipient acceptance |
@@ -325,7 +343,8 @@ The design considers:
 ### 13.4 Known limitations and residual risks
 
 - Compromise of a sender or recipient endpoint can expose plaintext and keys.
-- Compromise of a recipient's long-term KEM private key may expose previously recorded messages encrypted to that key; v0.1 lacks forward secrecy.
+- Compromise of an endpoint or one-time prekey private key before successful processing and deletion may expose the associated message.
+- Forward secrecy depends on one-time prekey non-reuse, sender-side secret erasure and recipient-side private-key deletion. Backups, snapshots, memory dumps or storage remanence may weaken that guarantee.
 - Metadata remains visible to the relay and network observers to the extent not protected by transport security.
 - A malicious recipient can copy or disclose plaintext after decryption.
 - A malicious sender can send harmful content; signatures establish origin/integrity, not safety or truth.
@@ -360,9 +379,11 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 - Select and verify Rust/Python ML-KEM-768, HKDF-SHA-384, AES-256-GCM and ML-DSA-65 library support.
 - Define request-signature canonicalisation and replay protection.
 - Produce cross-language known-answer and envelope test vectors.
-- Review the long-term-key compromise limitation and key-rotation procedure.
+- Validate one-time prekey claim atomicity, non-reuse, expiry and deletion lifecycle.
+- Test recipient crash consistency between decryption, durable message storage, prekey deletion and ACK.
+- Verify forward-secrecy assumptions and document limits of secure erasure.
 
-**Exit gate:** Rust and Python produce and verify identical envelope/signature test vectors; no protocol ambiguity remains in the v0.1 wire format.
+**Exit gate:** Rust and Python produce and verify identical envelope/signature and prekey-claim test vectors; concurrent claim tests prove single use; crash-consistency tests prove a processed message can be ACKed again after its private prekey is deleted.
 
 ### Phase M1 — Mailbox and lease foundation
 
@@ -395,6 +416,7 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 
 - Fuzz envelope parsing and request authentication.
 - Test malformed keys, signatures, ciphertext, timestamps and replay.
+- Test prekey pool exhaustion, concurrent claims, abandoned-claim expiry, no-reuse enforcement and prekey revocation.
 - Test key rotation, lease expiry, revocation and quota exhaustion.
 - Verify Rust/Python interoperability and document known limitations.
 - Review logs and database contents for plaintext leakage.
@@ -417,18 +439,22 @@ MAIL v0.1 is accepted only when:
 10. Expiry, lease transitions, quotas and cleanup are enforced and tested.
 11. Rust and Python interoperate using published test vectors.
 12. Existing BOARD tests and behaviour remain unchanged.
+13. Every accepted message uses a distinct signed one-time prekey; the relay rejects reuse, expired claims and mismatched sender/claim bindings.
+14. The recipient deletes the consumed private prekey only after durable local message processing, and can safely re-ACK duplicate deliveries without decrypting again.
+15. No static KEM fallback is possible when the prekey pool is empty.
 
 ## 17. Decisions still requiring explicit review
 
 The following choices should be confirmed before M0 is declared complete:
 
-1. **KEM suite:** ML-KEM-768 alone for v0.1, with hybrid X25519 evaluation deferred, or a vetted standardised hybrid suite if implementation support is already mature.
-2. **Forward secrecy:** accept the documented v0.1 limitation, or make a pre-key/one-time-pre-key design a prerequisite.
-3. **Lease defaults:** 7-day ACTIVE lease plus 24-hour GRACE as initial defaults.
-4. **GRACE behaviour:** no new mail; permit retrieval, ACK and renewal until grace ends.
-5. **Message limits:** choose concrete initial payload, queue, byte and rate limits as relay configuration.
-6. **Deletion policy:** choose ACK tombstone duration and operational backup retention before making any deletion claims.
-7. **Request authentication:** settle the exact signed-request canonical form and nonce storage strategy.
+1. **KEM suite:** ML-KEM-768 for v0.1; evaluate a vetted standardised hybrid ML-KEM-768 + X25519 suite before freezing the suite identifier. No custom hybrid combiner.
+2. **Forward secrecy:** mandatory for v0.1 through one-time ML-KEM prekeys, one accepted message per prekey, no reuse after claim, and recipient private-key deletion after durable processing.
+3. **Prekey claim policy:** choose claim lifetime, outstanding-claim limits, replenishment low-water mark and abandoned-claim cleanup policy.
+4. **Lease defaults:** 7-day ACTIVE lease plus 24-hour GRACE as initial defaults.
+5. **GRACE behaviour:** no new mail; permit retrieval, ACK and renewal until grace ends.
+6. **Message limits:** choose concrete initial payload, queue, byte and rate limits as relay configuration.
+7. **Deletion policy:** choose ACK tombstone duration and operational backup retention before making any deletion claims.
+8. **Request authentication:** settle the exact signed-request canonical form and nonce storage strategy.
 
 ---
 
