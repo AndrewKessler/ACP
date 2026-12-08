@@ -29,8 +29,13 @@ class ACPClient:
         response.raise_for_status()
         return response.json()
 
-    async def board(self, topic: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        response = await self._http.get("/v1/board", params={"topic": topic, "limit": limit})
+    async def board(
+        self, topic: str | None = None, limit: int = 50, before: int | None = None,
+    ) -> dict[str, Any]:
+        """Return a page of BOARD posts and a keyset cursor for the next page."""
+        response = await self._http.get(
+            "/v1/board", params={"topic": topic, "limit": limit, "before": before},
+        )
         response.raise_for_status()
         return response.json()
 
