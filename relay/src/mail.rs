@@ -590,7 +590,7 @@ mod tests {
         fields.extend_from_slice(&lease.to_be_bytes());
         fields.extend_from_slice(&max_ttl.to_be_bytes());
         let message = signed_action_bytes(
-            b"ACP-MAILBOX-REGISTER\\0v1", agent_id, timestamp, nonce, &fields,
+            b"ACP-MAILBOX-REGISTER\0v1", agent_id, timestamp, nonce, &fields,
         );
         let provider = crypto::Ed25519Provider;
         let signature = crypto::SignatureProvider::sign(&provider, secret_key, &message).unwrap();
