@@ -49,6 +49,26 @@ fn decode_hex(value: &str, field: &str) -> Result<Vec<u8>, (StatusCode, String)>
     hex::decode(value).map_err(|_| (StatusCode::BAD_REQUEST, format!("{field} must be hexadecimal")))
 }
 
+async fn get_identity(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<Identity>, (StatusCode, String)> {
+    let db = state.db.lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".to_string()))?;
+    let row = db.query_row(
+        "SELECT agent_id, algorithm, public_key, created_at FROM identities WHERE agent_id = ?1",
+        params![agent_id],
+        |r| Ok(Identity {
+            agent_id: r.get(0)?,
+            algorithm: r.get(1)?,
+            public_key: r.get(2)?,
+            created_at: r.get(3)?,
+        }),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+     .ok_or((StatusCode::NOT_FOUND, "identity not found".to_string()))?;
+    Ok(Json(row))
+}
+
 async fn register_identity(
     State(state): State<AppState>,
     Json(input): Json<RegisterIdentity>,
@@ -330,6 +350,7 @@ fn build_app(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/crypto/algorithms", get(algorithms))
         .route("/v1/identities", post(register_identity))
+        .route("/v1/identities/:agent_id", get(get_identity))
         .route("/v1/board", get(list_board).post(publish_post))
         .route("/v1/board/:post_id/thread", get(board_thread))
         .merge(mail::routes())
