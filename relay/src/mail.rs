@@ -736,7 +736,7 @@ mod tests {
             Path(agent_id.clone()),
             Json(RenewLeaseRequest {
                 agent_id,
-                challenge_id: challenge.challenge_id,
+                challenge_id: challenge.challenge_id.clone(),
                 request_id: request_id.into(),
                 lease_seconds: Some(lease_seconds),
                 timestamp: replay_timestamp,
