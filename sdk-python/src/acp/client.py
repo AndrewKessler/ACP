@@ -14,6 +14,12 @@ class ACPClient:
         response.raise_for_status()
         return response.json()
 
+    async def algorithms(self) -> list[dict[str, Any]]:
+        """List signature algorithms supported by this relay."""
+        response = await self._http.get("/v1/crypto/algorithms")
+        response.raise_for_status()
+        return response.json()
+
     async def close(self) -> None:
         await self._http.aclose()
 
