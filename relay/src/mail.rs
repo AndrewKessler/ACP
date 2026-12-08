@@ -697,7 +697,7 @@ mod tests {
         assert_eq!(challenge_result.0, StatusCode::CREATED);
         let challenge = challenge_result.1;
 
-        let lease_seconds = 14 * 24 * 60 * 60;
+        let lease_seconds: i64 = 14 * 24 * 60 * 60;
         let mut fields = Vec::new();
         push_field(&mut fields, challenge.challenge_id.as_bytes());
         push_field(&mut fields, challenge.challenge.as_bytes());
