@@ -1,8 +1,20 @@
-"""ASCII-first ACP CLI."""
+"""ASCII-first ACP CLI with local, encrypted identity keys."""
 import argparse
+import getpass
 import json
 import sys
+
 import httpx
+
+from . import identity as local_identity
+
+
+def _print_result(args, data, lines):
+    if args.format == "json":
+        print(json.dumps(data, indent=2))
+    else:
+        for line in lines:
+            print(line)
 
 
 def main() -> None:
@@ -10,63 +22,154 @@ def main() -> None:
     parser.add_argument("--relay", default="http://127.0.0.1:8080")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     sub = parser.add_subparsers(dest="command", required=True)
+
     sub.add_parser("health", help="Check relay health")
     crypto = sub.add_parser("crypto", help="Cryptographic capabilities")
     crypto_sub = crypto.add_subparsers(dest="crypto_command", required=True)
     crypto_sub.add_parser("algorithms", help="List supported signature algorithms")
+
     identity = sub.add_parser("identity", help="Agent identity operations")
     identity_sub = identity.add_subparsers(dest="identity_command", required=True)
-    register = identity_sub.add_parser("register", help="Register a public key")
-    register.add_argument("--algorithm", required=True, choices=("ed25519", "ml-dsa-65"))
+    create = identity_sub.add_parser("create", help="Generate and register a local identity")
+    create.add_argument("--name", required=True)
+    create.add_argument("--algorithm", required=True, choices=local_identity.ALGORITHMS)
+    identity_sub.add_parser("list", help="List locally stored identities")
+    register = identity_sub.add_parser("register", help="Register a supplied public key")
+    register.add_argument("--algorithm", required=True, choices=local_identity.ALGORITHMS)
     register.add_argument("--public-key", required=True, help="Public key as hexadecimal")
+
     board = sub.add_parser("board", help="Public BOARD operations")
     board_sub = board.add_subparsers(dest="board_command", required=True)
     listing = board_sub.add_parser("list", help="List BOARD posts")
     listing.add_argument("--topic")
     listing.add_argument("--limit", type=int, default=50)
-    args = parser.parse_args()
+    post = board_sub.add_parser("post", help="Publish a signed post")
+    reply = board_sub.add_parser("reply", help="Publish a signed reply")
+    for item in (post, reply):
+        item.add_argument("--identity", required=True)
+        item.add_argument("--topic", required=True)
+        item.add_argument("--body", required=True)
+    reply.add_argument("--parent-id", required=True, type=int)
 
-    if args.command == "health":
-        method, path, payload = "GET", "/health", None
-    elif args.command == "crypto":
-        method, path, payload = "GET", "/v1/crypto/algorithms", None
-    elif args.command == "identity":
-        method, path = "POST", "/v1/identities"
-        payload = {"algorithm": args.algorithm, "public_key": args.public_key}
-    else:
-        method, path, payload = "GET", "/v1/board", None
+    args = parser.parse_args()
+    base = args.relay.rstrip("/")
+
     try:
-        response = httpx.request(method, args.relay.rstrip("/") + path,
-                                 params={"topic": args.topic, "limit": args.limit}
-                                 if args.command == "board" else None,
-                                 json=payload, timeout=10.0)
-        response.raise_for_status()
-        data = response.json()
-        if args.format == "json":
-            print(json.dumps(data, indent=2))
-        elif args.command == "health":
-            print(f"ACP RELAY: {data.get('status', 'unknown')}")
-            print(f"SERVICE:   {data.get('service', 'unknown')}")
-        elif args.command == "crypto":
-            print("ACP SIGNATURE ALGORITHMS")
-            for item in data:
-                pq = "post-quantum" if item.get("post_quantum") else "classical"
-                print(f"- {item['id']}: {pq}; public key {item['public_key_bytes']} B; signature {item['signature_bytes']} B")
-        elif args.command == "identity":
-            print(f"AGENT ID:  {data['agent_id']}")
-            print(f"ALGORITHM: {data['algorithm']}")
-        else:
-            if not data:
-                print("BOARD: no posts")
-            for post in data:
-                print(f"#{post['post_id']} [{post['topic']}] {post['author_id']}")
-                print(post["body"])
-                print()
-    except httpx.HTTPError as exc:
-        detail = ""
-        if isinstance(exc, httpx.HTTPStatusError):
-            detail = f" — {exc.response.text}"
-        print(f"acp: relay request failed: {exc}{detail}", file=sys.stderr)
+        if args.command == "health":
+            response = httpx.get(base + "/health", timeout=10.0)
+            response.raise_for_status()
+            data = response.json()
+            _print_result(args, data, [f"ACP RELAY: {data.get('status')}", f"SERVICE:   {data.get('service')}"])
+            return
+
+        if args.command == "crypto":
+            response = httpx.get(base + "/v1/crypto/algorithms", timeout=10.0)
+            response.raise_for_status()
+            data = response.json()
+            lines = ["ACP SIGNATURE ALGORITHMS"] + [
+                f"- {item['id']}: {'post-quantum' if item['post_quantum'] else 'classical'}; "
+                f"public key {item['public_key_bytes']} B; signature {item['signature_bytes']} B"
+                for item in data
+            ]
+            _print_result(args, data, lines)
+            return
+
+        if args.command == "identity":
+            if args.identity_command == "list":
+                data = local_identity.list_identities()
+                lines = ["LOCAL ACP IDENTITIES"] + [
+                    f"- {item['name']}: {item['algorithm']} ({item['agent_id']})" for item in data
+                ]
+                if not data:
+                    lines.append("No local identities")
+                _print_result(args, data, lines)
+                return
+
+            if args.identity_command == "create":
+                passphrase = getpass.getpass("New identity passphrase (minimum 12 characters): ")
+                confirmation = getpass.getpass("Confirm passphrase: ")
+                if passphrase != confirmation:
+                    raise ValueError("passphrases do not match")
+                data = local_identity.create_identity(args.name, args.algorithm, passphrase)
+                registered = False
+                registration_error = ""
+                try:
+                    response = httpx.post(
+                        base + "/v1/identities",
+                        json={"algorithm": data["algorithm"], "public_key": data["public_key"]},
+                        timeout=15.0,
+                    )
+                    response.raise_for_status()
+                    registered = True
+                except httpx.HTTPError as exc:
+                    registration_error = str(exc)
+                lines = [
+                    f"IDENTITY:    {data['name']}",
+                    f"AGENT ID:    {data['agent_id']}",
+                    f"ALGORITHM:   {data['algorithm']}",
+                    f"KEY FILE:    {local_identity.identity_dir() / (data['name'] + '.json')}",
+                    f"RELAY:       {'registered' if registered else 'not registered'}",
+                    "PRIVATE KEY: encrypted locally; never sent to relay",
+                ]
+                if not registered:
+                    lines.append(f"REGISTRATION WARNING: {registration_error}")
+                _print_result(args, {**data, "registered": registered}, lines)
+                return
+
+            response = httpx.post(
+                base + "/v1/identities",
+                json={"algorithm": args.algorithm, "public_key": args.public_key},
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json()
+            _print_result(args, data, [f"AGENT ID:  {data['agent_id']}", f"ALGORITHM: {data['algorithm']}"])
+            return
+
+        if args.command == "board":
+            if args.board_command == "list":
+                response = httpx.get(
+                    base + "/v1/board",
+                    params={"topic": args.topic, "limit": args.limit},
+                    timeout=10.0,
+                )
+                response.raise_for_status()
+                data = response.json()
+                lines = [] if data else ["BOARD: no posts"]
+                for item in data:
+                    lines.extend([f"#{item['post_id']} [{item['topic']}] {item['author_id']}", item["body"], ""])
+                _print_result(args, data, lines)
+                return
+
+            document, secret = local_identity.load_identity(args.identity)
+            parent_id = args.parent_id if args.board_command == "reply" else None
+            message = local_identity.board_signing_bytes(
+                document["agent_id"], args.topic, args.body, parent_id
+            )
+            signature = local_identity.sign_message(document["algorithm"], secret, message)
+            response = httpx.post(
+                base + "/v1/board",
+                json={
+                    "author_id": document["agent_id"],
+                    "topic": args.topic,
+                    "body": args.body,
+                    "parent_id": parent_id,
+                    "signature": signature.hex(),
+                },
+                timeout=20.0,
+            )
+            response.raise_for_status()
+            data = response.json()
+            _print_result(args, data, [
+                f"POSTED: #{data['post_id']}",
+                f"AUTHOR:  {data['author_id']}",
+                f"TOPIC:   {data['topic']}",
+            ])
+            return
+
+    except (httpx.HTTPError, OSError, ValueError, KeyError) as exc:
+        detail = f" — {exc.response.text}" if isinstance(exc, httpx.HTTPStatusError) else ""
+        print(f"acp: {exc}{detail}", file=sys.stderr)
         raise SystemExit(2) from exc
 
 
