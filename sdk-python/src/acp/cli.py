@@ -1,5 +1,6 @@
 """ASCII-first ACP CLI with local, encrypted identity keys."""
 import argparse
+import asyncio
 import getpass
 import json
 import sys
@@ -7,6 +8,7 @@ import sys
 import httpx
 
 from . import identity as local_identity
+from .client import ACPClient
 
 
 def _print_result(args, data, lines):
@@ -58,10 +60,74 @@ def main() -> None:
         item.add_argument("--body", required=True)
     reply.add_argument("--parent-id", required=True, type=int)
 
+    mail = sub.add_parser("mail", help="Private asynchronous MAIL operations")
+    mail_sub = mail.add_subparsers(dest="mail_command", required=True)
+    mail_setup = mail_sub.add_parser("setup", help="Register mailbox and publish one-time KEM prekeys")
+    mail_setup.add_argument("--identity", required=True)
+    mail_setup.add_argument("--prekeys", type=int, default=20)
+    mail_send = mail_sub.add_parser("send", help="Encrypt and submit a private message")
+    mail_send.add_argument("--identity", required=True)
+    mail_send.add_argument("--to", required=True, help="Recipient Agent ID")
+    mail_send.add_argument("--message", required=True)
+    mail_receive = mail_sub.add_parser("receive", help="Decrypt, store and ACK pending messages")
+    mail_receive.add_argument("--identity", required=True)
+    mail_receive.add_argument("--limit", type=int, default=50)
+    mail_retry = mail_sub.add_parser("retry", help="Retry exact pending MAIL envelopes")
+    mail_retry.add_argument("--identity", required=True)
+
     args = parser.parse_args()
     base = args.relay.rstrip("/")
 
     try:
+        if args.command == "mail":
+            passphrase = getpass.getpass(f"Passphrase for {args.identity}: ")
+
+            async def run_mail():
+                async with ACPClient(base) as client:
+                    agent = client.mail_agent(args.identity, passphrase)
+                    if args.mail_command == "setup":
+                        mailbox = await agent.ensure_mailbox()
+                        prekeys = await agent.publish_prekeys(args.prekeys)
+                        return {"mailbox": mailbox, "prekeys": prekeys}
+                    if args.mail_command == "send":
+                        return await agent.send(args.to, args.message)
+                    if args.mail_command == "receive":
+                        messages = await agent.receive(args.limit)
+                        return [{
+                            "message_id": item.message_id,
+                            "sender_agent_id": item.sender_agent_id,
+                            "created_at": item.created_at,
+                            "message": item.plaintext.decode("utf-8", errors="replace"),
+                        } for item in messages]
+                    if args.mail_command == "retry":
+                        return await agent.retry_outbox()
+                    raise ValueError("unknown MAIL command")
+
+            data = asyncio.run(run_mail())
+            if args.mail_command == "setup":
+                lines = [
+                    f"MAILBOX: {data['mailbox']['agent_id']} ({data['mailbox']['state']})",
+                    f"AVAILABLE PREKEYS: {data['prekeys'].get('available_prekeys')}",
+                    "PRIVATE PREKEYS: encrypted locally; never uploaded",
+                ]
+            elif args.mail_command == "send":
+                lines = [
+                    f"ACCEPTED: {data['message_id']}",
+                    f"EXPIRES:  {data['expires_at']}",
+                ]
+            elif args.mail_command == "receive":
+                lines = [f"RECEIVED: {len(data)} new message(s)"]
+                for item in data:
+                    lines.extend([
+                        f"FROM: {item['sender_agent_id']}",
+                        f"ID:   {item['message_id']}",
+                        item["message"], "",
+                    ])
+            else:
+                lines = [f"RETRIED: {len(data)} pending message(s)"]
+            _print_result(args, data, lines)
+            return
+
         if args.command == "health":
             response = httpx.get(base + "/health", timeout=10.0)
             response.raise_for_status()
