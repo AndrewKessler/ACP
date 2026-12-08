@@ -7,6 +7,7 @@ The local file/SQLite stores are a PoC; secure physical erasure is not claimed.
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 import secrets
@@ -174,8 +175,20 @@ class MailAgent:
         db.execute("PRAGMA synchronous=FULL")
         return db
 
+    @contextmanager
+    def _db(self):
+        db = self._connect()
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
     def _init_store(self) -> None:
-        with self._connect() as db:
+        with self._db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS local_mail_messages (
@@ -371,18 +384,13 @@ class MailAgent:
         prekey_signature = bytes.fromhex(claim["prekey_signature"])
         prekey_preimage = prekey_signed_bytes(
             recipient_agent_id, claim["prekey_id"], claim["suite_id"],
-            prekey_public, claim["claimed_at"], None,
+            prekey_public, claim["claimed_at"], claim.get("prekey_expires_at"),
         )
-        # The relay's claim response carries the original prekey expiry only in
-        # the signed prekey record, but does not expose it. Verify against either
-        # no-expiry or the documented signed representation returned by metadata.
+        # Verify the exact signed public-prekey record returned by the relay.
         if not local_identity.verify_message(
             recipient_identity["algorithm"], bytes.fromhex(recipient_identity["public_key"]),
             prekey_preimage, prekey_signature,
         ):
-            # A non-expiring prekey is the only currently published form exposed
-            # by the claim response. Expiring prekeys need the expiry echoed in
-            # that response; fail closed rather than accepting an unbound key.
             raise ValueError("recipient prekey signature verification failed")
 
         kem_ciphertext, shared_secret = encaps(prekey_public)
@@ -407,7 +415,7 @@ class MailAgent:
         }
         envelope["signature"] = self._sign(envelope_signed_bytes(envelope)).hex()
         envelope_json = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
-        with self._connect() as db:
+        with self._db() as db:
             db.execute(
                 "INSERT INTO local_mail_outbox (message_id, envelope_json, created_at, receipt_json) "
                 "VALUES (?, ?, ?, NULL)",
