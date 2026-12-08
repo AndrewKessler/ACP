@@ -16,3 +16,4 @@ hex = "0.4"
 pqcrypto-mldsa = "0.1.2"
 pqcrypto-traits = "0.3"
 zeroize = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
