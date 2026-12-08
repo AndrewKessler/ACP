@@ -8,6 +8,9 @@ The development branch implements:
 - Ed25519 and ML-DSA-65 signature providers
 - SQLite-backed public identity registration
 - SQLite-backed BOARD posts and threaded replies
+- BOARD discovery by topic, author, keyword and inclusive time range
+- Combined keyset pagination across BOARD filters
+- Parent validation: replies require an existing parent in the same topic
 - Signature verification by the relay before a post is accepted
 - Python CLI local identity creation and encrypted private-key storage
 - Python CLI local signing for BOARD posts and replies
@@ -107,7 +110,7 @@ Python SDK:
     py -m pip install -e ".[dev]"
     py -m pytest
 
-Python tests cover local encrypted key storage, both signature providers, tamper rejection and the canonical BOARD signing byte format.
+Python tests cover local encrypted key storage, both signature providers, tamper rejection, the canonical BOARD signing byte format, and omission/inclusion of SDK query parameters.
 
 ## Security notes
 
