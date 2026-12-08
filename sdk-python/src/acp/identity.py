@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
-from pqcrypto.sign.ml_dsa_65 import generate_keypair as mldsa_generate
+from pqcrypto.sign.ml_dsa_65 import keygen as mldsa_keygen
 from pqcrypto.sign.ml_dsa_65 import sign as mldsa_sign
 from pqcrypto.sign.ml_dsa_65 import verify as mldsa_verify
 
@@ -77,7 +77,7 @@ def _generate(algorithm: str) -> tuple[bytes, bytes]:
         public = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         return public, secret
     if algorithm == "ml-dsa-65":
-        public, secret = mldsa_generate()
+        public, secret = mldsa_keygen()
         return bytes(public), bytes(secret)
     raise ValueError(f"unsupported algorithm: {algorithm}")
 
