@@ -444,6 +444,7 @@ struct PrekeyClaimResponse {
     suite_id: String,
     public_key: String,
     prekey_signature: String,
+    prekey_expires_at: Option<i64>,
     claimed_at: i64,
     expires_at: i64,
 }
@@ -469,7 +470,7 @@ async fn claim_prekey(
         b"ACP-MAIL-PREKEY-CLAIM\0v1", &signed_fields)?;
 
     if let Some(existing) = db.query_row(
-        "SELECT c.claim_id, c.prekey_id, p.suite_id, p.public_key, p.signature, c.claimed_at, c.expires_at
+        "SELECT c.claim_id, c.prekey_id, p.suite_id, p.public_key, p.signature, p.expires_at, c.claimed_at, c.expires_at
          FROM mail_claims c JOIN mail_prekeys p ON p.prekey_id = c.prekey_id
          WHERE c.sender_agent_id = ?1 AND c.request_id = ?2 AND p.agent_id = ?3",
         params![input.sender_agent_id, input.request_id, recipient_agent_id],
@@ -477,7 +478,8 @@ async fn claim_prekey(
             claim_id: row.get(0)?, request_id: input.request_id.clone(),
             sender_agent_id: input.sender_agent_id.clone(), recipient_agent_id: recipient_agent_id.clone(),
             prekey_id: row.get(1)?, suite_id: row.get(2)?, public_key: row.get(3)?,
-            prekey_signature: row.get(4)?, claimed_at: row.get(5)?, expires_at: row.get(6)?,
+            prekey_signature: row.get(4)?, prekey_expires_at: row.get(5)?,
+            claimed_at: row.get(6)?, expires_at: row.get(7)?,
         }),
     ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
         return Ok((StatusCode::OK, Json(existing)));
@@ -505,14 +507,14 @@ async fn claim_prekey(
         params![recipient_agent_id, now],
     ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let candidate: Option<(String, String, String, String)> = db.query_row(
-        "SELECT prekey_id, suite_id, public_key, signature FROM mail_prekeys
+    let candidate: Option<(String, String, String, String, Option<i64>)> = db.query_row(
+        "SELECT prekey_id, suite_id, public_key, signature, expires_at FROM mail_prekeys
          WHERE agent_id = ?1 AND state = 'AVAILABLE'
          ORDER BY created_at ASC, prekey_id ASC LIMIT 1",
         params![recipient_agent_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (prekey_id, suite_id, public_key, prekey_signature) =
+    let (prekey_id, suite_id, public_key, prekey_signature, prekey_expires_at) =
         candidate.ok_or((StatusCode::CONFLICT, "NO_PREKEY_AVAILABLE".into()))?;
 
     let mut random = [0u8; 16];
@@ -537,7 +539,7 @@ async fn claim_prekey(
     Ok((StatusCode::CREATED, Json(PrekeyClaimResponse {
         claim_id, request_id: input.request_id, sender_agent_id: input.sender_agent_id,
         recipient_agent_id, prekey_id, suite_id, public_key, prekey_signature,
-        claimed_at: now, expires_at,
+        prekey_expires_at, claimed_at: now, expires_at,
     })))
 }
 
