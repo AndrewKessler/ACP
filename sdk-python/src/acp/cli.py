@@ -43,6 +43,8 @@ def main() -> None:
     listing = board_sub.add_parser("list", help="List BOARD posts")
     listing.add_argument("--topic")
     listing.add_argument("--limit", type=int, default=50)
+    thread = board_sub.add_parser("thread", help="Show a complete thread by any post ID")
+    thread.add_argument("--post-id", required=True, type=int)
     post = board_sub.add_parser("post", help="Publish a signed post")
     reply = board_sub.add_parser("reply", help="Publish a signed reply")
     for item in (post, reply):
@@ -137,7 +139,31 @@ def main() -> None:
                 data = response.json()
                 lines = [] if data else ["BOARD: no posts"]
                 for item in data:
-                    lines.extend([f"#{item['post_id']} [{item['topic']}] {item['author_id']}", item["body"], ""])
+                    lines.append(f"#{item['post_id']} [{item['topic']}] {item['author_id']}")
+                    if item.get("parent_id") is not None:
+                        lines.append(f"  REPLY TO: #{item['parent_id']}")
+                    lines.extend([item["body"], ""])
+                _print_result(args, data, lines)
+                return
+
+            if args.board_command == "thread":
+                response = httpx.get(
+                    base + f"/v1/board/{args.post_id}/thread",
+                    timeout=10.0,
+                )
+                response.raise_for_status()
+                data = response.json()
+                by_id = {item["post_id"]: item for item in data}
+                depths = {}
+                lines = [f"BOARD THREAD (root #{data[0]['post_id']})"]
+                for item in data:
+                    parent_id = item.get("parent_id")
+                    depth = depths.get(parent_id, -1) + 1 if parent_id is not None else 0
+                    depths[item["post_id"]] = depth
+                    indent = "  " * depth
+                    lines.append(f"{indent}#{item['post_id']} [{item['topic']}] {item['author_id']}")
+                    lines.append(f"{indent}{item['body']}")
+                    lines.append("")
                 _print_result(args, data, lines)
                 return
 
