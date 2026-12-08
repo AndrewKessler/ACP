@@ -816,7 +816,7 @@ mod tests {
         with_unknown_field["plaintext"] = serde_json::Value::String("must-not-be-accepted".into());
         let (unknown_status, _) =
             http_json(&app, "POST", "/v1/mail", Some(with_unknown_field)).await;
-        assert_eq!(unknown_status, StatusCode::BAD_REQUEST);
+        assert_eq!(unknown_status, StatusCode::UNPROCESSABLE_ENTITY);
 
         let mut bad_signature = envelope.clone();
         bad_signature.signature = "00".into();
