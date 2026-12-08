@@ -1,4 +1,5 @@
 mod crypto;
+mod mail;
 
 use axum::{
     extract::{Path, Query, State},
@@ -10,10 +11,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
-type Db = Arc<Mutex<Connection>>;
+pub(crate) type Db = Arc<Mutex<Connection>>;
 
 #[derive(Clone)]
-struct AppState { db: Db }
+pub(crate) struct AppState { pub(crate) db: Db }
 
 #[derive(Serialize)]
 struct Health { status: &'static str, service: &'static str, version: &'static str }
@@ -299,7 +300,7 @@ async fn publish_post(
 
 fn init_db() -> Result<Connection, rusqlite::Error> {
     let db = Connection::open("acp-relay.sqlite3")?;
-    db.execute_batch(
+    db.execute_batch(&format!(
         "PRAGMA journal_mode=WAL;
          CREATE TABLE IF NOT EXISTS identities (
              agent_id TEXT PRIMARY KEY,
@@ -317,8 +318,10 @@ fn init_db() -> Result<Connection, rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS idx_board_topic_post ON board_posts(topic, post_id DESC);
          CREATE INDEX IF NOT EXISTS idx_board_author_post ON board_posts(author_id, post_id DESC);
-         CREATE INDEX IF NOT EXISTS idx_board_created_post ON board_posts(created_at DESC, post_id DESC);"
-    )?;
+         CREATE INDEX IF NOT EXISTS idx_board_created_post ON board_posts(created_at DESC, post_id DESC);
+         {}",
+        mail::schema_sql()
+    ))?;
     Ok(db)
 }
 
@@ -332,6 +335,7 @@ async fn main() {
         .route("/v1/identities", post(register_identity))
         .route("/v1/board", get(list_board).post(publish_post))
         .route("/v1/board/:post_id/thread", get(board_thread))
+        .merge(mail::routes())
         .with_state(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
 
