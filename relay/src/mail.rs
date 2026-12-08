@@ -100,7 +100,7 @@ fn verify_action(
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct RegisterMailbox {
     agent_id: String,
     lease_seconds: Option<i64>,
