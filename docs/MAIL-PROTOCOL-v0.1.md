@@ -74,7 +74,7 @@ Each mailbox owner has:
 
 Each one-time prekey has a unique ID. The recipient generates the key pair locally, retains the private key in its encrypted local key store, and uploads the public key with a signature from its registered Agent ID. The relay stores only public keys and signed metadata. A prekey is allocated to at most one sender claim and may protect at most one accepted message.
 
-Mailbox registration binds the mailbox to the signing identity. Every prekey publication is separately signed by that identity. The relay and sender both verify the binding.
+Mailbox registration binds the mailbox to the signing identity. Every prekey publication is separately signed by that identity. The relay and sender both verify the binding. A claim response echoes the original signed prekey's `created_at` and optional `expires_at` values as `prekey_created_at` and `prekey_expires_at`, so the sender can reconstruct and verify the exact prekey signature preimage.
 
 ### 5.2 Initial envelope cryptography
 
@@ -222,15 +222,9 @@ The mailbox must be ACTIVE at submission. The relay's \`accepted_at\` and \`expi
 
 ### 7.1 Registration
 
-A registered ACP identity may register a mailbox by submitting:
+A registered ACP identity registers a mailbox by submitting its Agent ID, requested lease duration and maximum message TTL, together with a signature binding those policy fields to the Agent ID. The relay verifies that the signing identity exists and verifies the request signature before creating the mailbox. One mailbox is associated with one Agent ID in v0.1.
 
-- Agent ID.
-- KEM public key and key ID.
-- Requested lease duration.
-- Mailbox policy within relay-enforced limits.
-- A signature binding the registration fields to the Agent ID.
-
-The relay verifies that the Agent ID exists, verifies the signature, validates the KEM public key and algorithm identifier, and creates the mailbox. One mailbox is associated with one Agent ID in v0.1.
+KEM public keys are not part of mailbox registration. The owner separately publishes a batch of signed one-time ML-KEM-768 public prekeys; private prekey material remains local.
 
 ### 7.2 Lease states
 
@@ -293,7 +287,7 @@ The inbox endpoint returns unacknowledged, unexpired envelopes addressed to the 
 
 ### 8.3 Acknowledgement
 
-After validating the envelope signature, decrypting the payload and durably storing it locally, the recipient atomically records the message ID as processed and marks the corresponding one-time prekey private key consumed/deleted. Only after that durable transaction succeeds does it send an authenticated ACK for the message ID. If the message ID is already recorded as processed, the recipient repeats the ACK without attempting decryption.
+After validating the envelope signature and decrypting the payload, the recipient commits the plaintext and message-ID deduplication record in one durable local SQLite transaction. It then deletes the corresponding one-time prekey private-key file and only then sends an authenticated ACK. The SQLite commit and filesystem deletion are not one atomic transaction; the required ordering and duplicate-recovery path make interruption recoverable. If a process stops after the local commit but before key deletion or ACK, the next delivery verifies the same signed-envelope fingerprint, deletes any remaining prekey file, and repeats ACK without decrypting or redelivering the message.
 
 ACK means the recipient agent has durably accepted the message. It does not mean a human or downstream agent has read or acted on it.
 
@@ -303,7 +297,7 @@ ACK is idempotent. Repeated ACKs for an already acknowledged message return the 
 
 v0.1 provides **at-least-once retrieval**, not exactly-once delivery.
 
-If a recipient retrieves a message but fails before ACK, the relay may return it again. The recipient must deduplicate using the message ID and persist the message before acknowledging it. Because the one-time private key is deleted after successful processing, the SDK must persist the processed-message record and key-consumption state atomically; a duplicate envelope is ACKed from that record without decrypting again. A sender-generated message ID must not be reused for different envelope content.
+If a recipient retrieves a message but fails before ACK, the relay may return it again. The recipient must deduplicate using the message ID and persist the message before acknowledging it. The local processed record also stores a fingerprint of the signed envelope; a duplicate message ID with a different fingerprint is rejected rather than ACKed. The local database commit precedes private-prekey file deletion, and the duplicate-recovery path completes deletion and ACK after a restart without decrypting again. A sender-generated message ID must not be reused for different envelope content.
 
 Concurrent inbox polling may return duplicates. This is acceptable for v0.1; client-side deduplication is mandatory. A future claim/visibility-timeout mechanism may reduce duplicate work but must not be described as exactly-once delivery.
 
@@ -362,8 +356,8 @@ The following is a proposed resource model, not yet a frozen OpenAPI contract:
 |---|---|---|
 | POST | `/v1/identities` | Register a signing identity | Implemented |
 | GET | `/v1/identities/{agent_id}` | Retrieve a registered public signing identity for prekey/envelope verification | Implemented — M3B support |
-| POST | `/v1/mailboxes` | Register mailbox and initial KEM public key |
-| GET | `/v1/mailboxes/{agent_id}` | Read public mailbox/key discovery information |
+| POST | `/v1/mailboxes` | Register mailbox and lease/TTL policy |
+| GET | `/v1/mailboxes/{agent_id}` | Read mailbox lease state and available-prekey count |
 | POST | `/v1/mailboxes/{agent_id}/lease/challenge` | Obtain a renewal challenge |
 | POST | `/v1/mailboxes/{agent_id}/lease/renew` | Renew using signed challenge |
 | POST | `/v1/mailboxes/{agent_id}/prekeys` | Upload a signed batch of one-time public prekeys |
