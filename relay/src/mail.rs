@@ -680,7 +680,7 @@ mod tests {
         let challenge_nonce = "21112222333344445555666677778888";
         let challenge_timestamp = now_unix();
         let challenge_signature = sign_test_action(
-            &agent_id, &secret_key, b"ACP-MAIL-LEASE-CHALLENGE\\0v1",
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-CHALLENGE\0v1",
             challenge_timestamp, challenge_nonce, request_id.as_bytes(),
         );
         let challenge_result = lease_challenge(
@@ -706,7 +706,7 @@ mod tests {
         let renew_nonce = "31112222333344445555666677778888";
         let renew_timestamp = now_unix();
         let renew_signature = sign_test_action(
-            &agent_id, &secret_key, b"ACP-MAIL-LEASE-RENEW\\0v1",
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-RENEW\0v1",
             renew_timestamp, renew_nonce, &fields,
         );
         let renewed = renew_lease(
@@ -728,7 +728,7 @@ mod tests {
         let replay_nonce = "41112222333344445555666677778888";
         let replay_timestamp = now_unix();
         let replay_signature = sign_test_action(
-            &agent_id, &secret_key, b"ACP-MAIL-LEASE-RENEW\\0v1",
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-RENEW\0v1",
             replay_timestamp, replay_nonce, &fields,
         );
         let replay = renew_lease(
