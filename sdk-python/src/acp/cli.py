@@ -153,7 +153,6 @@ def main() -> None:
                 )
                 response.raise_for_status()
                 data = response.json()
-                by_id = {item["post_id"]: item for item in data}
                 depths = {}
                 lines = [f"BOARD THREAD (root #{data[0]['post_id']})"]
                 for item in data:
