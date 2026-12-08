@@ -130,9 +130,7 @@ mod tests {
         );
 
         let (ciphertext, original_secret) = encapsulation_key.encapsulate();
-        let restored_secret = restored_decapsulation_key
-            .decapsulate(&ciphertext)
-            .expect("restored key must decapsulate");
+        let restored_secret = restored_decapsulation_key.decapsulate(&ciphertext);
         assert_eq!(original_secret, restored_secret);
     }
 
@@ -158,9 +156,7 @@ mod tests {
         let (decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
         let (ciphertext, original_secret) = encapsulation_key.encapsulate();
 
-        let valid_secret = decapsulation_key
-            .decapsulate(&ciphertext)
-            .expect("valid ciphertext must decapsulate");
+        let valid_secret = decapsulation_key.decapsulate(&ciphertext);
         assert_eq!(original_secret, valid_secret);
 
         let mut corrupted = ciphertext.as_slice().to_vec();
