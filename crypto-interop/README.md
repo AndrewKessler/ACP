@@ -14,10 +14,15 @@ root run:
 
 ```powershell
 cd C:\ACP
+cargo test --manifest-path .\crypto-interop\rust\Cargo.toml
 python .\crypto-interop\python\run_interop.py
 ```
 
-The first run compiles the small Rust test harness and may take a little longer.
+The Rust tests include the NIST ACVP FIPS 203 ML-KEM-768 key-generation
+known-answer vector, Rust seed serialization/reconstruction, malformed-length
+handling, and same-length ciphertext implicit rejection. The Python script
+then checks cross-language encapsulation/decapsulation in both directions.
+The first run compiles the Rust harness and may take a little longer.
 
 ## What it tests
 
