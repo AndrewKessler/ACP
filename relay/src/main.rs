@@ -317,7 +317,7 @@ fn init_db() -> Result<Connection, rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS idx_board_topic_post ON board_posts(topic, post_id DESC);
          CREATE INDEX IF NOT EXISTS idx_board_author_post ON board_posts(author_id, post_id DESC);
-         CREATE INDEX IF NOT EXISTS idx_board_created_post ON board_posts(created_at DESC, post_id DESC);
+         CREATE INDEX IF NOT EXISTS idx_board_created_post ON board_posts(created_at DESC, post_id DESC);"
     )?;
     Ok(db)
 }
