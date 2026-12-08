@@ -448,15 +448,15 @@ async fn claim_prekey(
     if input.request_id.trim().is_empty() || input.request_id.len() > 128 {
         return Err((StatusCode::BAD_REQUEST, "request_id must be 1..128 bytes".into()));
     }
-    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    let mut db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
     verify_action(&db, &input.sender_agent_id, input.timestamp, &input.nonce, &input.signature,
         b"ACP-MAIL-PREKEY-CLAIM\0v1", recipient_agent_id.as_bytes())?;
 
     if let Some(existing) = db.query_row(
         "SELECT c.claim_id, c.prekey_id, p.suite_id, p.public_key, p.signature, c.claimed_at, c.expires_at
          FROM mail_claims c JOIN mail_prekeys p ON p.prekey_id = c.prekey_id
-         WHERE c.sender_agent_id = ?1 AND c.request_id = ?2",
-        params![input.sender_agent_id, input.request_id],
+         WHERE c.sender_agent_id = ?1 AND c.request_id = ?2 AND p.agent_id = ?3",
+        params![input.sender_agent_id, input.request_id, recipient_agent_id],
         |row| Ok(PrekeyClaimResponse {
             claim_id: row.get(0)?, request_id: input.request_id.clone(),
             sender_agent_id: input.sender_agent_id.clone(), recipient_agent_id: recipient_agent_id.clone(),
@@ -503,7 +503,6 @@ async fn claim_prekey(
     OsRng.fill_bytes(&mut random);
     let claim_id = hex::encode(random);
     let expires_at = now + CLAIM_SECONDS;
-    let mut db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
     let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let changed = tx.execute(
         "UPDATE mail_prekeys SET state = 'CLAIMED' WHERE prekey_id = ?1 AND state = 'AVAILABLE'",
