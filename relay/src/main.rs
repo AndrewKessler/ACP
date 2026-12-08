@@ -1050,4 +1050,23 @@ mod tests {
         assert_eq!(replay_status, StatusCode::CONFLICT);
     }
 
+    #[tokio::test]
+    async fn http_identity_lookup_returns_only_registered_public_material() {
+        let state = AppState { db: Arc::new(Mutex::new(test_http_db())) };
+        let app = build_app(state);
+        let (agent_id, _) = http_register_identity(&app).await;
+        let uri = format!("/v1/identities/{}", agent_id.replace(':', "%3A"));
+        let (status, identity) = http_json(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(identity["agent_id"], agent_id);
+        assert_eq!(identity["algorithm"], "ed25519");
+        assert!(identity["public_key"].is_string());
+        assert!(identity.get("secret_key").is_none());
+
+        let (missing_status, _) = http_json(
+            &app, "GET", "/v1/identities/acp%3Aed25519%3Amissing", None,
+        ).await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    }
+
 }
