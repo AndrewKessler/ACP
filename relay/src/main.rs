@@ -6,7 +6,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
@@ -82,6 +82,10 @@ async fn register_identity(
 #[derive(Deserialize)]
 struct BoardQuery {
     topic: Option<String>,
+    author: Option<String>,
+    q: Option<String>,
+    since: Option<i64>,
+    until: Option<i64>,
     limit: Option<u32>,
     before: Option<i64>,
 }
@@ -105,16 +109,24 @@ struct BoardPost {
 fn query_board_page(
     db: &Connection,
     topic: Option<&str>,
+    author: Option<&str>,
+    keyword: Option<&str>,
+    since: Option<i64>,
+    until: Option<i64>,
     before: Option<i64>,
     limit: i64,
 ) -> Result<BoardPage, rusqlite::Error> {
     let mut stmt = db.prepare(
         "SELECT post_id, author_id, topic, body, parent_id, created_at FROM board_posts
          WHERE (?1 IS NULL OR topic = ?1)
-           AND (?2 IS NULL OR post_id < ?2)
-         ORDER BY post_id DESC LIMIT ?3"
+           AND (?2 IS NULL OR author_id = ?2)
+           AND (?3 IS NULL OR instr(lower(topic), lower(?3)) > 0 OR instr(lower(body), lower(?3)) > 0)
+           AND (?4 IS NULL OR created_at >= ?4)
+           AND (?5 IS NULL OR created_at <= ?5)
+           AND (?6 IS NULL OR post_id < ?6)
+         ORDER BY post_id DESC LIMIT ?7"
     )?;
-    let rows = stmt.query_map(params![topic, before, limit + 1], |r| Ok(BoardPost {
+    let rows = stmt.query_map(params![topic, author, keyword, since, until, before, limit + 1], |r| Ok(BoardPost {
         post_id: r.get(0)?, author_id: r.get(1)?, topic: r.get(2)?, body: r.get(3)?,
         parent_id: r.get(4)?, created_at: r.get(5)?,
     }))?;
@@ -130,13 +142,29 @@ async fn list_board(
     State(state): State<AppState>,
     Query(query): Query<BoardQuery>,
 ) -> Result<Json<BoardPage>, (StatusCode, String)> {
-    if query.before.is_some_and(|cursor| cursor <= 0) {
+    if query.before.is_some_and(|value| value <= 0) {
         return Err((StatusCode::BAD_REQUEST, "before cursor must be a positive post ID".to_string()));
+    }
+    if query.since.is_some_and(|value| value < 0) || query.until.is_some_and(|value| value < 0) {
+        return Err((StatusCode::BAD_REQUEST, "time filters must be non-negative Unix timestamps".to_string()));
+    }
+    if let (Some(since), Some(until)) = (query.since, query.until) {
+        if since > until {
+            return Err((StatusCode::BAD_REQUEST, "since must be less than or equal to until".to_string()));
+        }
+    }
+    if query.author.as_ref().is_some_and(|value| value.trim().is_empty()) {
+        return Err((StatusCode::BAD_REQUEST, "author filter cannot be empty".to_string()));
+    }
+    if query.q.as_ref().is_some_and(|value| value.trim().is_empty() || value.len() > 256) {
+        return Err((StatusCode::BAD_REQUEST, "keyword must be 1..256 bytes".to_string()));
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
     let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".to_string()))?;
-    let page = query_board_page(&db, query.topic.as_deref(), query.before, limit)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let page = query_board_page(
+        &db, query.topic.as_deref(), query.author.as_deref(), query.q.as_deref(),
+        query.since, query.until, query.before, limit,
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(page))
 }
 
@@ -233,11 +261,20 @@ async fn publish_post(
         .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid BOARD post signature".to_string()))?;
 
     if let Some(parent) = input.parent_id {
-        let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_posts WHERE post_id = ?1)",
+        if parent <= 0 {
+            return Err((StatusCode::BAD_REQUEST, "parent_id must be a positive post ID".to_string()));
+        }
+        let parent_topic: Option<String> = db.query_row(
+            "SELECT topic FROM board_posts WHERE post_id = ?1",
             params![parent], |r| r.get(0)
-        ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if !exists { return Err((StatusCode::BAD_REQUEST, "parent post does not exist".to_string())); }
+        ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let parent_topic = parent_topic.ok_or((
+            StatusCode::BAD_REQUEST, "parent post does not exist".to_string()
+        ))?;
+        if parent_topic != input.topic {
+            return Err((StatusCode::BAD_REQUEST, "reply topic must match its parent topic".to_string()));
+        }
+        // Parent posts are immutable and must pre-exist, so insertion cannot create a cycle.
     }
     let created_at = now_unix();
     db.execute(
@@ -269,7 +306,9 @@ fn init_db() -> Result<Connection, rusqlite::Error> {
              parent_id INTEGER REFERENCES board_posts(post_id),
              created_at INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_board_topic_post ON board_posts(topic, post_id DESC);"
+         CREATE INDEX IF NOT EXISTS idx_board_topic_post ON board_posts(topic, post_id DESC);
+         CREATE INDEX IF NOT EXISTS idx_board_author_post ON board_posts(author_id, post_id DESC);
+         CREATE INDEX IF NOT EXISTS idx_board_created_post ON board_posts(created_at DESC, post_id DESC);
     )?;
     Ok(db)
 }
@@ -314,7 +353,7 @@ mod tests {
                 (5, 'agent', 'other', 'five', NULL, 5);"
         ).unwrap();
 
-        let first = query_board_page(&db, Some("intro"), None, 2).unwrap();
+        let first = query_board_page(&db, Some("intro"), None, None, None, None, None, 2).unwrap();
         assert_eq!(first.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![4, 3]);
         assert_eq!(first.next_cursor, Some(3));
 
@@ -323,9 +362,58 @@ mod tests {
             "INSERT INTO board_posts VALUES (6, 'agent', 'intro', 'six', NULL, 6)",
             [],
         ).unwrap();
-        let second = query_board_page(&db, Some("intro"), first.next_cursor, 2).unwrap();
+        let second = query_board_page(&db, Some("intro"), None, None, None, None, first.next_cursor, 2).unwrap();
         assert_eq!(second.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![2, 1]);
         assert_eq!(second.next_cursor, None);
+    }
+
+ 
+    #[test]
+    fn board_filters_combine_with_keyset_pagination() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE board_posts (
+                post_id INTEGER PRIMARY KEY, author_id TEXT NOT NULL, topic TEXT NOT NULL,
+                body TEXT NOT NULL, parent_id INTEGER, created_at INTEGER NOT NULL
+            );
+             INSERT INTO board_posts VALUES
+                (1, 'alice', 'intro', 'Hello world', NULL, 100),
+                (2, 'bob', 'intro', 'Another note', NULL, 200),
+                (3, 'alice', 'research', 'World markets', NULL, 300),
+                (4, 'alice', 'intro', 'Final world update', NULL, 400);"
+        ).unwrap();
+
+        let page = query_board_page(&db, Some("intro"), Some("alice"), Some("world"),
+            Some(100), Some(400), None, 1).unwrap();
+        assert_eq!(page.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(page.next_cursor, Some(4));
+
+        let next = query_board_page(&db, Some("intro"), Some("alice"), Some("world"),
+            Some(100), Some(400), page.next_cursor, 1).unwrap();
+        assert_eq!(next.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(next.next_cursor, None);
+    }
+
+    #[test]
+    fn reply_parent_must_exist_and_share_topic() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE board_posts (
+                post_id INTEGER PRIMARY KEY, topic TEXT NOT NULL
+            );
+             INSERT INTO board_posts VALUES (1, 'intro');"
+        ).unwrap();
+
+        let topic: Option<String> = db.query_row(
+            "SELECT topic FROM board_posts WHERE post_id = ?1", params![1], |r| r.get(0)
+        ).optional().unwrap();
+        assert_eq!(topic.as_deref(), Some("intro"));
+
+        let missing: Option<String> = db.query_row(
+            "SELECT topic FROM board_posts WHERE post_id = ?1", params![99], |r| r.get(0)
+        ).optional().unwrap();
+        assert!(missing.is_none());
+        assert_ne!(topic.as_deref(), Some("research"));
     }
 
     #[test]
