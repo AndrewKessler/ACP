@@ -126,32 +126,82 @@ The relay's claim operation must be atomic under concurrent senders. A prekey ca
 
 ## 6. Envelope and wire format
 
-The protocol is versioned. The cryptographic signing input must be deterministic across Rust and Python.
+MAIL v0.1 uses a versioned JSON transport representation and a deterministic binary signing preimage. JSON key ordering and whitespace are not part of the signature. Binary fields are represented as lowercase hexadecimal strings in JSON and decoded to raw bytes before canonical signing.
 
-The preferred canonical representation is deterministic CBOR as defined by RFC 8949. HTTP endpoints may transport binary fields as base64url strings in JSON, but signing and hashing operate on the canonical binary representation, not on arbitrary JSON serialisations.
+### 6.1 JSON envelope
 
-A v0.1 envelope contains at least:
+The v0.1 envelope contains exactly the following protocol fields (implementations may reject unknown fields until an extension mechanism is specified):
 
-| Field | Purpose |
-|---|---|
-| `protocol_version` | MAIL protocol version |
-| `suite_id` | Explicit cryptographic suite |
-| `message_id` | Sender-generated unique ID |
-| `sender_agent_id` | Registered sender identity |
-| `recipient_agent_id` | Destination mailbox |
-| `recipient_prekey_id` | Single-use recipient prekey used for encapsulation |
-| `prekey_claim_id` | Relay claim authorising this sender to use the prekey |
-| `created_at` | Sender creation time (Unix seconds) |
-| `requested_ttl_seconds` | Sender-requested maximum queue lifetime; relay applies policy caps |
-| `kem_ciphertext` | ML-KEM encapsulation ciphertext |
-| `aead_nonce` | AES-GCM nonce |
-| `ciphertext` | Encrypted payload and authentication tag |
-| `signature_algorithm` | Sender signature algorithm |
-| `signature` | Signature over canonical envelope fields |
+| Field | Type | Purpose |
+|---|---|---|
+| \`protocol_version\` | unsigned integer | Must be \`1\` |
+| \`suite_id\` | string | Must be \`ml-kem-768-hkdf-sha384-aes256gcm-v1\` |
+| \`message_id\` | string | Sender-generated unique message identifier |
+| \`sender_agent_id\` | string | Registered sender identity |
+| \`recipient_agent_id\` | string | Destination mailbox |
+| \`recipient_prekey_id\` | string | Single-use recipient prekey |
+| \`prekey_claim_id\` | string | Relay-issued claim authorising use of that prekey |
+| \`created_at\` | signed 64-bit integer | Sender creation time in Unix seconds |
+| \`requested_ttl_seconds\` | signed 64-bit integer | Requested queue lifetime; relay applies policy caps |
+| \`kem_ciphertext\` | hex string | ML-KEM-768 encapsulation ciphertext (1,088 bytes) |
+| \`aead_nonce\` | hex string | AES-256-GCM nonce (12 bytes) |
+| \`ciphertext\` | hex string | AEAD ciphertext including the 16-byte GCM tag |
+| \`signature\` | hex string | Sender signature over the canonical binary preimage |
 
-The encrypted payload is opaque to the relay. Application-level content type, message body and optional application metadata belong inside the encrypted payload. v0.1 does not define a plaintext subject line.
+The signature algorithm is determined by the registered sender identity; it is not selected by an unauthenticated envelope field.
 
-All integer widths, byte-string limits, required/optional fields, canonical ordering, signature preimage and error handling must be specified in the implementation's wire-format appendix and covered by shared test vectors. Unknown critical versions or suite identifiers are rejected; implementations must not silently downgrade.
+### 6.2 Canonical signing preimage
+
+The signature preimage is constructed in this exact order:
+
+1. ASCII domain prefix \`ACP-MAIL-ENVELOPE\\0v1\`.
+2. \`protocol_version\` as an unsigned 32-bit big-endian integer.
+3. Length-prefixed UTF-8 \`suite_id\`.
+4. Length-prefixed UTF-8 \`message_id\`.
+5. Length-prefixed UTF-8 \`sender_agent_id\`.
+6. Length-prefixed UTF-8 \`recipient_agent_id\`.
+7. Length-prefixed UTF-8 \`recipient_prekey_id\`.
+8. Length-prefixed UTF-8 \`prekey_claim_id\`.
+9. \`created_at\` as a signed 64-bit big-endian integer.
+10. \`requested_ttl_seconds\` as a signed 64-bit big-endian integer.
+11. Length-prefixed raw \`kem_ciphertext\` bytes.
+12. Length-prefixed raw \`aead_nonce\` bytes.
+13. Length-prefixed raw \`ciphertext\` bytes.
+
+A length-prefixed field is encoded as an unsigned 64-bit big-endian byte length followed by exactly that many bytes. The signature field is excluded from the preimage. The sender signs these bytes using the signature algorithm registered for its Agent ID. Hexadecimal text itself is never signed; decoded binary bytes are signed.
+
+### 6.3 Initial relay validation bounds
+
+The current PoC submission handler enforces:
+
+- Protocol version exactly \`1\` and the exact suite identifier above.
+- Message ID: 1–128 UTF-8 bytes.
+- Sender and recipient Agent IDs: 1–256 bytes.
+- Prekey and claim IDs: 1–128 bytes.
+- \`created_at\`: within the relay's ±5-minute acceptance window.
+- Requested TTL: 60–604,800 seconds.
+- ML-KEM-768 ciphertext: exactly 1,088 bytes.
+- AES-GCM nonce: exactly 12 bytes.
+- AEAD ciphertext: 16–262,144 bytes, including the authentication tag.
+
+These are initial PoC bounds, not final public-relay quota policy. The relay does not decapsulate, decrypt or inspect the application payload.
+
+### 6.4 Submission idempotency and receipt
+
+The relay computes an envelope fingerprint:
+
+\`SHA256("ACP-MAIL-ENVELOPE-HASH\\0v1" || signing_preimage || u64be(signature_length) || signature_bytes)\`
+
+For a new message, successful acceptance returns HTTP 201 and a receipt containing \`message_id\`, \`sender_agent_id\`, \`recipient_agent_id\`, \`accepted_at\` and \`expires_at\`. A retry with the same message ID, sender and envelope fingerprint returns HTTP 200 with the original receipt. Reuse of a message ID for different signed content, or by a different sender, returns a conflict.
+
+On first acceptance, a single SQLite transaction binds the prekey claim to the message ID, changes the relay-side public prekey state from \`CLAIMED\` to \`CONSUMED\`, and stores the signed encrypted envelope and its fingerprint. The recipient's private prekey remains local and is retained until successful authenticated decryption and durable recipient-side processing.
+
+The relay computes:
+
+\`effective_ttl = min(requested_ttl, recipient_max_ttl, relay_max_ttl, mailbox_lease_remaining)\`
+
+The mailbox must be ACTIVE at submission. The relay's \`accepted_at\` and \`expires_at\` values are authoritative receipt/storage metadata and are not sender-signed envelope fields.
+
 
 ## 7. Mailbox registration and lease protocol
 
@@ -300,8 +350,8 @@ The following is a proposed resource model, not yet a frozen OpenAPI contract:
 | POST | `/v1/mailboxes/{agent_id}/prekeys` | Upload a signed batch of one-time public prekeys |
 | POST | `/v1/mailboxes/{agent_id}/prekeys/claim` | Atomically claim one available prekey for an authenticated sender |
 | POST | `/v1/mailboxes/{agent_id}/prekeys/{prekey_id}/revoke` | Revoke an unclaimed prekey |
-| POST | `/v1/mail` | Submit signed encrypted envelope |
-| GET | `/v1/mail/inbox` | Retrieve queued envelopes (authenticated) |
+| POST | `/v1/mail` | Submit signed encrypted envelope | Implemented — M2A |
+| GET | `/v1/mail/inbox` | Retrieve queued envelopes (authenticated) | Planned — M2B |
 | POST | `/v1/mail/{message_id}/ack` | Acknowledge durable recipient acceptance |
 
 The exact request-signature header, error model, cursor rules, status codes and JSON field names must be settled in the OpenAPI contract before implementation. All mailbox-owner operations and inbox operations require authenticated request signatures.
@@ -403,16 +453,25 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 - Request signatures use action-specific domain separation. The signed action encoding is: domain bytes, length-prefixed Agent ID, signed 64-bit big-endian timestamp, length-prefixed 16-byte nonce (hex on the JSON API), then length-prefixed action fields. Prekey signatures bind Agent ID, prekey ID, suite, raw public-key bytes, creation time and optional expiry.
 - Initial endpoints: `POST /v1/mailboxes`, `GET /v1/mailboxes/{agent_id}`, `POST /v1/mailboxes/{agent_id}/lease/challenge`, `POST /v1/mailboxes/{agent_id}/lease/renew`, `POST /v1/mailboxes/{agent_id}/prekeys`, and `POST /v1/mailboxes/{agent_id}/prekeys/claim`.
 
-**Implementation status:** relay routes and additive schema are committed. Prekey batch publication and claim binding use SQLite transactions; claimed prekeys are updated conditionally from `AVAILABLE`, and the claim lookup is bound to the requested recipient. Unit tests cover additive schema creation, ACTIVE → GRACE → SUSPENDED transitions and single-use prekey state changes. Handler-level tests exercise signed mailbox registration, tampered-signature rejection and nonce replay rejection. Full HTTP integration tests, plus signed challenge/renewal, prekey publication/claim, concurrent claim and claim-expiry tests, remain before this phase is accepted.
+**Implementation status:** M1A and M1B are accepted for the current PoC scope. The relay has additive mailbox, nonce, challenge, public-prekey and claim tables; signed registration, status, lease challenge/renewal, prekey publication and claim routes; and replay protection. The user ran the complete Rust suite at commit `ccc9cfc`: 18 passed, 0 failed. HTTP integration tests exercise health/algorithm discovery, mailbox registration/status, lease challenge/renewal, prekey publication and claim/idempotent retry through the actual Axum router. The competing-claim test remains a handler-level test using the current single mutex-protected SQLite connection; it is not a multi-connection SQLite stress test.
 
 ### Phase M2 — Encrypted submission and inbox
 
-- Implement client-side KEM encapsulation and AEAD encryption.
-- Implement signed envelope creation and relay verification.
-- Persist encrypted envelopes and implement authenticated inbox retrieval.
-- Add message size, TTL, quota and rate-limit enforcement.
+#### M2A — Relay submission (implemented; awaiting local test)
 
-**Exit gate:** two independent local identities can exchange encrypted messages while the relay stores only ciphertext; relay-side inspection finds no plaintext.
+- Define the v1 JSON envelope and deterministic, domain-separated binary signing preimage in Section 6.
+- Implement `POST /v1/mail`: verify the sender's registered signature, validate suite/field bounds, verify the sender/recipient/prekey/claim binding, require an ACTIVE recipient mailbox and compute relay-authoritative TTL.
+- Atomically bind the claim to one message, mark the relay-side public prekey CONSUMED and store only the signed encrypted envelope and its fingerprint.
+- Identical retries return the original receipt; a message ID reused for different signed content is rejected.
+- HTTP integration test covers successful submission, exact retry, conflicting content and atomic claim/prekey state updates. This test has been committed but awaits the user's local run.
+
+#### M2B — Authenticated inbox retrieval (not yet implemented)
+
+- Implement recipient-authenticated, bounded inbox retrieval with stable pagination and expiry filtering.
+- Bind the request signature to the method, canonical path/query, timestamp, nonce and requested cursor/page size.
+- Return encrypted envelope objects only; never return messages for an unauthenticated Agent ID.
+
+**Exit gate:** two independent local identities can exchange encrypted messages while the relay stores only ciphertext; recipient-only authenticated inbox retrieval is verified over HTTP.
 
 ### Phase M3 — ACK, retries and cleanup
 
