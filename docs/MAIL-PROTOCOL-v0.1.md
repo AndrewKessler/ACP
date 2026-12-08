@@ -96,7 +96,14 @@ The HKDF context is fixed for v0.1 as follows:
 - AES-GCM associated data is `"ACP-MAIL-AEAD\\0v1" || info`.
 - The protocol/version is domain-separated by the `v1` domain prefix; all routing and claim identifiers are bound in the exact order above.
 
-The same `info` bytes and associated data are used by every implementation. Cross-language known-answer tests are required before the suite is considered interoperable. The sender signature covers every sender-controlled envelope field except the signature field itself; relay-assigned receipt fields are not part of the envelope.
+The same `info` bytes and associated data are used by every implementation.
+
+Initial HKDF known-answer vector:
+- IKM: the 32 bytes `00 01 02 ... 1f`.
+- Fields: suite `ml-kem-768-hkdf-sha384-aes256gcm-v1`, message ID `message-001`, sender `acp:ed25519:sender`, recipient `acp:ed25519:recipient`, prekey ID `prekey-001`, claim ID `claim-001`.
+- Expected 32-byte OKM: `f4371129961fcc6b352178060c7c30aad910e6c18a8fa655fbe8d4cf30d79924`.
+
+Cross-language known-answer tests using this vector are required before the suite is considered interoperable. The sender signature covers every sender-controlled envelope field except the signature field itself; relay-assigned receipt fields are not part of the envelope.
 
 The sender signs the canonical envelope representation, including all sender-controlled routing metadata, requested TTL, prekey and claim IDs, KEM ciphertext, nonce and ciphertext; the signature field itself is excluded from the signed preimage. The relay verifies this signature and verifies that the claim belongs to the sender and is unused before accepting the envelope. It atomically binds the claim to this one message, computes and stores its own authoritative `accepted_at` and `expires_at` values, and returns those values in the submission receipt. The recipient verifies the sender signature again before treating the decrypted content as authentic.
 
