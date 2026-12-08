@@ -467,6 +467,60 @@ mod tests {
         (status, value)
     }
 
+
+
+    async fn http_get_mail_inbox(
+        app: &Router,
+        agent_id: &str,
+        secret_key: &[u8],
+        limit: u32,
+        cursor: Option<(i64, &str)>,
+        nonce: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        let mut uri = format!("/v1/mail/inbox?limit={limit}");
+        if let Some((accepted_at, message_id)) = cursor {
+            uri.push_str(&format!(
+                "&before_accepted_at={accepted_at}&before_message_id_hex={}",
+                hex::encode(message_id.as_bytes())
+            ));
+        }
+        let body_hash = Sha256::digest(b"");
+        let mut fields = Vec::new();
+        http_push_field(&mut fields, b"GET");
+        http_push_field(&mut fields, uri.as_bytes());
+        http_push_field(&mut fields, &body_hash);
+        let timestamp = now_unix();
+        let signature = http_sign_action(
+            agent_id, secret_key, b"ACP-MAIL-HTTP-REQUEST\0v1",
+            timestamp, nonce, &fields,
+        );
+        let request = Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .header("x-acp-agent-id", agent_id)
+            .header("x-acp-timestamp", timestamp.to_string())
+            .header("x-acp-nonce", nonce)
+            .header("x-acp-signature", signature)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let value = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(&bytes).to_string())
+            })
+        };
+        (status, value)
+    }
+
     fn test_http_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -870,6 +924,109 @@ mod tests {
         assert!(!stored_envelope.contains("plaintext"));
         assert!(stored_envelope.contains("kem_ciphertext"));
         assert!(stored_envelope.contains("ciphertext"));
+    }
+
+
+    #[tokio::test]
+    async fn http_mail_inbox_requires_auth_and_returns_only_unacked_unexpired_recipient_mail_in_stable_pages() {
+        let state = AppState { db: Arc::new(Mutex::new(test_http_db())) };
+        let app = build_app(state.clone());
+        let (sender_id, _sender_secret) = http_register_identity(&app).await;
+        let (recipient_id, recipient_secret) = http_register_identity(&app).await;
+        let (other_recipient_id, _other_secret) = http_register_identity(&app).await;
+        let now = now_unix();
+
+        {
+            let db = state.db.lock().unwrap();
+            for recipient in [&recipient_id, &other_recipient_id] {
+                db.execute(
+                    "INSERT INTO mailboxes
+                     (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+                     VALUES (?1, 'ACTIVE', ?2, ?3, 604800, ?4, ?4)",
+                    rusqlite::params![recipient, now + 86_400, now + 86_400 + 86_400, now],
+                ).unwrap();
+            }
+
+            let seed_message = |recipient: &str, message_id: &str, accepted_at: i64,
+                                expires_at: i64, acked_at: Option<i64>| {
+                let prekey_id = format!("prekey-{message_id}");
+                let claim_id = format!("claim-{message_id}");
+                db.execute(
+                    "INSERT INTO mail_prekeys
+                     (prekey_id, agent_id, suite_id, public_key, created_at, signature, state)
+                     VALUES (?1, ?2, 'ml-kem-768-hkdf-sha384-aes256gcm-v1', '00', ?3, '00', 'CONSUMED')",
+                    rusqlite::params![prekey_id, recipient, accepted_at],
+                ).unwrap();
+                db.execute(
+                    "INSERT INTO mail_claims
+                     (claim_id, prekey_id, sender_agent_id, request_id, claimed_at, expires_at, message_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![claim_id, prekey_id, sender_id, message_id, accepted_at - 1, accepted_at + 300, message_id],
+                ).unwrap();
+                let envelope = mail::MailEnvelope {
+                    protocol_version: 1,
+                    suite_id: "ml-kem-768-hkdf-sha384-aes256gcm-v1".into(),
+                    message_id: message_id.into(),
+                    sender_agent_id: sender_id.clone(),
+                    recipient_agent_id: recipient.into(),
+                    recipient_prekey_id: prekey_id,
+                    prekey_claim_id: claim_id.clone(),
+                    created_at: accepted_at,
+                    requested_ttl_seconds: 3600,
+                    kem_ciphertext: hex::encode([0x44u8; 1088]),
+                    aead_nonce: hex::encode([0x55u8; 12]),
+                    ciphertext: hex::encode([0x66u8; 48]),
+                    signature: "00".into(),
+                };
+                let envelope_json = serde_json::to_string(&envelope).unwrap();
+                db.execute(
+                    "INSERT INTO mail_messages
+                     (message_id, sender_agent_id, recipient_agent_id, prekey_id, claim_id,
+                      envelope_json, envelope_hash, accepted_at, expires_at, acked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'test-hash', ?7, ?8, ?9)",
+                    rusqlite::params![
+                        message_id, sender_id, recipient, envelope.recipient_prekey_id,
+                        claim_id, envelope_json, accepted_at, expires_at, acked_at
+                    ],
+                ).unwrap();
+            };
+
+            seed_message(&recipient_id, "inbox-message-1", now - 20, now + 600, None);
+            seed_message(&recipient_id, "inbox-message-2", now - 10, now + 600, None);
+            seed_message(&recipient_id, "inbox-expired", now - 30, now - 1, None);
+            seed_message(&recipient_id, "inbox-acked", now - 25, now + 600, Some(now - 1));
+            seed_message(&other_recipient_id, "other-recipient-message", now - 5, now + 600, None);
+        }
+
+        let (unauth_status, _) = http_json(
+            &app, "GET", "/v1/mail/inbox?limit=1", None,
+        ).await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+        let first_nonce = "a0112233445566778899aabbccddeeff";
+        let (first_status, first) = http_get_mail_inbox(
+            &app, &recipient_id, &recipient_secret, 1, None, first_nonce,
+        ).await;
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(first["messages"][0]["envelope"]["message_id"], "inbox-message-1");
+        assert_eq!(first["next_cursor"]["message_id"], "inbox-message-1");
+
+        let cursor_time = first["next_cursor"]["accepted_at"].as_i64().unwrap();
+        let cursor_id = first["next_cursor"]["message_id"].as_str().unwrap();
+        let (second_status, second) = http_get_mail_inbox(
+            &app, &recipient_id, &recipient_secret, 1,
+            Some((cursor_time, cursor_id)), "b0112233445566778899aabbccddeeff",
+        ).await;
+        assert_eq!(second_status, StatusCode::OK);
+        assert_eq!(second["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(second["messages"][0]["envelope"]["message_id"], "inbox-message-2");
+        assert!(second["next_cursor"].is_null());
+
+        let (replay_status, _) = http_get_mail_inbox(
+            &app, &recipient_id, &recipient_secret, 1, None, first_nonce,
+        ).await;
+        assert_eq!(replay_status, StatusCode::CONFLICT);
     }
 
 }
