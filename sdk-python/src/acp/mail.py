@@ -384,7 +384,7 @@ class MailAgent:
         prekey_signature = bytes.fromhex(claim["prekey_signature"])
         prekey_preimage = prekey_signed_bytes(
             recipient_agent_id, claim["prekey_id"], claim["suite_id"],
-            prekey_public, claim["claimed_at"], claim.get("prekey_expires_at"),
+            prekey_public, claim["prekey_created_at"], claim.get("prekey_expires_at"),
         )
         # Verify the exact signed public-prekey record returned by the relay.
         if not local_identity.verify_message(
@@ -425,7 +425,7 @@ class MailAgent:
         response = await self.http.post("/v1/mail", json=envelope)
         response.raise_for_status()
         receipt = response.json()
-        with self._connect() as db:
+        with self._db() as db:
             db.execute(
                 "UPDATE local_mail_outbox SET receipt_json=? WHERE message_id=?",
                 (json.dumps(receipt, sort_keys=True), message_id),
