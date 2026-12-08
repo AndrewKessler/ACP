@@ -426,7 +426,7 @@ struct ClaimPrekeyRequest {
     signature: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 struct PrekeyClaimResponse {
     claim_id: String,
     request_id: String,
@@ -674,7 +674,7 @@ mod tests {
         let register = signed_register_input(
             &agent_id, &secret_key, "11112222333344445555666677778888", now_unix(),
         );
-        register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+        let _ = register_mailbox(State(state.clone()), Json(register)).await.unwrap();
 
         let request_id = "lease-renewal-test";
         let challenge_nonce = "21112222333344445555666677778888";
