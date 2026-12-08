@@ -354,7 +354,7 @@ The following is a proposed resource model, not yet a frozen OpenAPI contract:
 | POST | `/v1/mailboxes/{agent_id}/prekeys/{prekey_id}/revoke` | Revoke an unclaimed prekey |
 | POST | `/v1/mail` | Submit signed encrypted envelope | Implemented — M2A |
 | GET | `/v1/mail/inbox?limit={n}&before_accepted_at={t}&before_message_id_hex={hex}` | Retrieve authenticated, unacknowledged, unexpired envelopes using keyset pagination | Implemented — M2B |
-| POST | `/v1/mail/{message_id}/ack` | Acknowledge durable recipient acceptance |
+| POST | `/v1/mail/{message_id}/ack` | Acknowledge durable recipient acceptance | Implemented — M3A |
 
 The M2B inbox request uses the four authentication headers defined in Section 8.2. Its response is `{messages:[{envelope,accepted_at,expires_at}],next_cursor:{accepted_at,message_id}|null}`. A cursor is passed back as `before_accepted_at` plus UTF-8 message ID encoded as lowercase hex in `before_message_id_hex`. The endpoint returns HTTP 200 on success, 400 for malformed query/cursor data or unknown query fields, 401 for missing/invalid authentication, 404 for an unknown mailbox, and 409 for a mailbox state that cannot retrieve. All mailbox-owner operations and inbox operations require authenticated request signatures.
 
@@ -467,23 +467,37 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 - Identical retries return the original receipt; a message ID reused for different signed content is rejected.
 - HTTP integration test covers successful submission, exact retry, conflicting content and atomic claim/prekey state updates. The user pulled commit `260e503` and confirmed the full Rust suite passed: 19 passed, 0 failed. The submission test uses structurally valid fixture ciphertext; it does not yet prove real client-side ML-KEM/HKDF/AES-GCM encryption and decryption.
 
-#### M2B — Authenticated inbox retrieval (implemented; awaiting local test)
+#### M2B — Authenticated inbox retrieval (implemented; user-tested)
 
 - Implemented `GET /v1/mail/inbox` with recipient authentication using `x-acp-agent-id`, `x-acp-timestamp`, `x-acp-nonce` and `x-acp-signature` headers.
 - The request signature binds the HTTP method, canonical path/query, SHA-256 empty-body hash, timestamp, nonce, Agent ID, page size and cursor under the MAIL HTTP request domain.
 - Enforces a 1..100 page size (default 50), exclusive stable keyset pagination by `(accepted_at,message_id)`, recipient mailbox isolation, and filtering of acknowledged or expired messages.
 - ACTIVE and GRACE mailboxes can retrieve queued messages; suspended/revoked/reclaimed mailboxes cannot.
 - Returns the signed encrypted envelope plus relay acceptance/expiry metadata only. Inbox requests require authentication and replayed nonces are rejected.
-- HTTP integration coverage has been added for unauthenticated access rejection, recipient isolation, expiry/ACK filtering, stable two-page retrieval and nonce replay rejection. The test awaits the user's local run.
+- HTTP integration coverage has been added for unauthenticated access rejection, recipient isolation, expiry/ACK filtering, stable two-page retrieval and nonce replay rejection. The user ran the complete Rust suite at commit `cf29c8d`: 20 passed, 0 failed.
 
 **Exit gate:** two independent local identities can exchange encrypted messages while the relay stores only ciphertext; recipient-only authenticated inbox retrieval is verified over HTTP.
 
 ### Phase M3 — ACK, retries and cleanup
 
-- Implement idempotent ACK.
-- Implement at-least-once retrieval and client deduplication.
-- Implement expiry, ACK tombstones and bounded cleanup.
-- Test restart/recovery and duplicate retrieval.
+#### M3A — Authenticated ACK and relay tombstones (implemented; awaiting local test)
+
+- Implemented `POST /v1/mail/{message_id}/ack`. The recipient authenticates with the same four signed-request headers as inbox retrieval.
+- The request signature binds `POST`, the canonical URL-unreserved message path and the SHA-256 empty-body hash under `ACP-MAIL-HTTP-REQUEST\\0v1`.
+- Only the addressed recipient can ACK. Unknown messages and messages belonging to another recipient are indistinguishable (`404`).
+- ACK is idempotent: repeat ACKs return the original `acked_at` value. ACK is a durable transport acceptance signal, not a human read receipt.
+- Relay cleanup moves ACKed and expired rows into a bounded tombstone table, then removes the stored envelope ciphertext. Tombstones retain the sender/recipient IDs, envelope fingerprint and receipt timestamps for 30 days, allowing exact submission retries to return the original receipt and duplicate ACKs to remain idempotent.
+- Expired-message tombstones cannot be ACKed and return `410 MESSAGE_EXPIRED`. ACKed tombstones return the original ACK receipt.
+- Cleanup is opportunistic and runs during inbox retrieval, ACK and submission requests. A dedicated background maintenance worker and configurable retention policy remain future work; if the relay receives no traffic, cleanup is not guaranteed to run on a schedule.
+- Message IDs are restricted to 1–128 URL-unreserved ASCII characters so the signed ACK request target is unambiguous.
+
+**M3A implementation status:** code and a unit test for authenticated, idempotent ACK/tombstone cleanup have been pushed; local compilation and tests are still required.
+
+#### M3B — SDK retry and recipient processing
+
+- Implement sender retry persistence and exact-envelope retransmission in the Python SDK.
+- Implement recipient-side message-ID deduplication, durable local storage, consumed-prekey deletion and ACK ordering.
+- Test restart/recovery and duplicate retrieval against the relay.
 
 **Exit gate:** crash/retry scenarios do not silently lose unacknowledged messages or deliver duplicate application processing when the SDK is used correctly.
 
