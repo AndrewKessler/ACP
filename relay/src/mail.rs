@@ -595,4 +595,90 @@ mod tests {
         b.expires_at = Some(2);
         assert_ne!(prekey_signed_bytes("agent", &a).unwrap(), prekey_signed_bytes("agent", &b).unwrap());
     }
+
+    fn test_mail_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE identities (
+                 agent_id TEXT PRIMARY KEY, algorithm TEXT NOT NULL,
+                 public_key TEXT NOT NULL, created_at INTEGER NOT NULL
+             );
+             CREATE TABLE board_posts (post_id INTEGER PRIMARY KEY, body TEXT NOT NULL);"
+        ).unwrap();
+        db.execute_batch(schema_sql()).unwrap();
+        db
+    }
+
+    #[test]
+    fn mail_schema_is_additive_and_creates_control_plane_tables() {
+        let db = test_mail_db();
+        let board_exists: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='board_posts'",
+            [], |row| row.get(0)
+        ).unwrap();
+        let mailbox_exists: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mailboxes'",
+            [], |row| row.get(0)
+        ).unwrap();
+        let prekey_exists: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mail_prekeys'",
+            [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(board_exists, 1);
+        assert_eq!(mailbox_exists, 1);
+        assert_eq!(prekey_exists, 1);
+    }
+
+    #[test]
+    fn lease_expiry_transitions_active_to_grace_to_suspended() {
+        let db = test_mail_db();
+        db.execute(
+            "INSERT INTO identities VALUES ('agent', 'ed25519', '00', 1)", []
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+             VALUES ('agent', 'ACTIVE', 100, 200, 3600, 1, 1)", []
+        ).unwrap();
+
+        refresh_mailbox_state(&db, "agent", 100).unwrap();
+        let state: String = db.query_row(
+            "SELECT state FROM mailboxes WHERE agent_id='agent'", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(state, "GRACE");
+
+        refresh_mailbox_state(&db, "agent", 200).unwrap();
+        let state: String = db.query_row(
+            "SELECT state FROM mailboxes WHERE agent_id='agent'", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(state, "SUSPENDED");
+    }
+
+    #[test]
+    fn one_time_prekey_can_only_be_claimed_once() {
+        let db = test_mail_db();
+        db.execute(
+            "INSERT INTO identities VALUES ('owner', 'ed25519', '00', 1)", []
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+             VALUES ('owner', 'ACTIVE', 1000, 2000, 3600, 1, 1)", []
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id, agent_id, suite_id, public_key, created_at, signature, state)
+             VALUES ('pk-1', 'owner', 'suite', '00', 1, '00', 'AVAILABLE')", []
+        ).unwrap();
+
+        let first = db.execute(
+            "UPDATE mail_prekeys SET state='CLAIMED' WHERE prekey_id='pk-1' AND state='AVAILABLE'", []
+        ).unwrap();
+        let second = db.execute(
+            "UPDATE mail_prekeys SET state='CLAIMED' WHERE prekey_id='pk-1' AND state='AVAILABLE'", []
+        ).unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(second, 0);
+    }
 }
