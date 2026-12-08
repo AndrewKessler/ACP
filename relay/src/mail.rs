@@ -440,6 +440,13 @@ struct PrekeyClaimResponse {
     expires_at: i64,
 }
 
+fn claim_request_signed_fields(recipient_agent_id: &str, request_id: &str) -> Vec<u8> {
+    let mut fields = Vec::new();
+    push_field(&mut fields, recipient_agent_id.as_bytes());
+    push_field(&mut fields, request_id.as_bytes());
+    fields
+}
+
 async fn claim_prekey(
     State(state): State<AppState>,
     Path(recipient_agent_id): Path<String>,
@@ -449,8 +456,9 @@ async fn claim_prekey(
         return Err((StatusCode::BAD_REQUEST, "request_id must be 1..128 bytes".into()));
     }
     let mut db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    let signed_fields = claim_request_signed_fields(&recipient_agent_id, &input.request_id);
     verify_action(&db, &input.sender_agent_id, input.timestamp, &input.nonce, &input.signature,
-        b"ACP-MAIL-PREKEY-CLAIM\0v1", recipient_agent_id.as_bytes())?;
+        b"ACP-MAIL-PREKEY-CLAIM\0v1", &signed_fields)?;
 
     if let Some(existing) = db.query_row(
         "SELECT c.claim_id, c.prekey_id, p.suite_id, p.public_key, p.signature, c.claimed_at, c.expires_at
@@ -809,8 +817,22 @@ mod tests {
         let claim_timestamp = now_unix();
         let claim_signature = sign_test_action(
             &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
-            claim_timestamp, claim_nonce, recipient_id.as_bytes(),
+            claim_timestamp, claim_nonce,
+            &claim_request_signed_fields(&recipient_id, claim_request_id),
         );
+        let tampered_request = claim_prekey(
+            State(state.clone()),
+            Path(recipient_id.clone()),
+            Json(ClaimPrekeyRequest {
+                sender_agent_id: sender_id.clone(),
+                request_id: "altered-request-id".into(),
+                timestamp: claim_timestamp,
+                nonce: claim_nonce.into(),
+                signature: claim_signature.clone(),
+            }),
+        ).await.unwrap_err();
+        assert_eq!(tampered_request.0, StatusCode::UNAUTHORIZED);
+
         let (claim_status, claim_response) = claim_prekey(
             State(state.clone()),
             Path(recipient_id.clone()),
@@ -831,7 +853,8 @@ mod tests {
         let retry_timestamp = now_unix();
         let retry_signature = sign_test_action(
             &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
-            retry_timestamp, retry_nonce, recipient_id.as_bytes(),
+            retry_timestamp, retry_nonce,
+            &claim_request_signed_fields(&recipient_id, claim_request_id),
         );
         let (retry_status, retry_response) = claim_prekey(
             State(state.clone()),
@@ -859,7 +882,8 @@ mod tests {
         let next_timestamp = now_unix();
         let next_signature = sign_test_action(
             &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
-            next_timestamp, next_nonce, recipient_id.as_bytes(),
+            next_timestamp, next_nonce,
+            &claim_request_signed_fields(&recipient_id, "sender-claim-request-2"),
         );
         let no_prekey = claim_prekey(
             State(state.clone()),
