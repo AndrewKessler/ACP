@@ -80,7 +80,17 @@ async fn register_identity(
 }
 
 #[derive(Deserialize)]
-struct BoardQuery { topic: Option<String>, limit: Option<u32> }
+struct BoardQuery {
+    topic: Option<String>,
+    limit: Option<u32>,
+    before: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct BoardPage {
+    posts: Vec<BoardPost>,
+    next_cursor: Option<i64>,
+}
 
 #[derive(Serialize)]
 struct BoardPost {
@@ -95,20 +105,30 @@ struct BoardPost {
 async fn list_board(
     State(state): State<AppState>,
     Query(query): Query<BoardQuery>,
-) -> Result<Json<Vec<BoardPost>>, (StatusCode, String)> {
+) -> Result<Json<BoardPage>, (StatusCode, String)> {
+    if query.before.is_some_and(|cursor| cursor <= 0) {
+        return Err((StatusCode::BAD_REQUEST, "before cursor must be a positive post ID".to_string()));
+    }
     let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
     let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".to_string()))?;
     let mut stmt = db.prepare(
         "SELECT post_id, author_id, topic, body, parent_id, created_at FROM board_posts
-         WHERE (?1 IS NULL OR topic = ?1) ORDER BY post_id DESC LIMIT ?2"
+         WHERE (?1 IS NULL OR topic = ?1)
+           AND (?2 IS NULL OR post_id < ?2)
+         ORDER BY post_id DESC LIMIT ?3"
     ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let rows = stmt.query_map(params![query.topic, limit], |r| Ok(BoardPost {
+    let rows = stmt.query_map(params![query.topic, query.before, limit + 1], |r| Ok(BoardPost {
         post_id: r.get(0)?, author_id: r.get(1)?, topic: r.get(2)?, body: r.get(3)?,
         parent_id: r.get(4)?, created_at: r.get(5)?,
     })).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut posts = Vec::new();
-    for row in rows { posts.push(row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?); }
-    Ok(Json(posts))
+    for row in rows {
+        posts.push(row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?);
+    }
+    let has_more = posts.len() > limit as usize;
+    if has_more { posts.truncate(limit as usize); }
+    let next_cursor = if has_more { posts.last().map(|post| post.post_id) } else { None };
+    Ok(Json(BoardPage { posts, next_cursor }))
 }
 
 async fn board_thread(
