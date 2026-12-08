@@ -1,7 +1,7 @@
 mod crypto;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -111,6 +111,51 @@ async fn list_board(
     Ok(Json(posts))
 }
 
+async fn board_thread(
+    State(state): State<AppState>,
+    Path(post_id): Path<i64>,
+) -> Result<Json<Vec<BoardPost>>, (StatusCode, String)> {
+    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".to_string()))?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_posts WHERE post_id = ?1)",
+        params![post_id], |r| r.get(0)
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !exists {
+        return Err((StatusCode::NOT_FOUND, "BOARD post not found".to_string()));
+    }
+
+    // Walk from the selected post to its root, then return the root and all descendants.
+    let mut stmt = db.prepare(
+        "WITH RECURSIVE
+         ancestors(post_id, parent_id) AS (
+             SELECT post_id, parent_id FROM board_posts WHERE post_id = ?1
+             UNION ALL
+             SELECT p.post_id, p.parent_id
+             FROM board_posts p JOIN ancestors a ON p.post_id = a.parent_id
+         ),
+         root(post_id) AS (
+             SELECT post_id FROM ancestors WHERE parent_id IS NULL LIMIT 1
+         ),
+         thread(post_id) AS (
+             SELECT post_id FROM root
+             UNION ALL
+             SELECT p.post_id FROM board_posts p JOIN thread t ON p.parent_id = t.post_id
+         )
+         SELECT p.post_id, p.author_id, p.topic, p.body, p.parent_id, p.created_at
+         FROM board_posts p JOIN thread t ON t.post_id = p.post_id
+         ORDER BY p.post_id ASC"
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let rows = stmt.query_map(params![post_id], |r| Ok(BoardPost {
+        post_id: r.get(0)?, author_id: r.get(1)?, topic: r.get(2)?, body: r.get(3)?,
+        parent_id: r.get(4)?, created_at: r.get(5)?,
+    })).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut posts = Vec::new();
+    for row in rows {
+        posts.push(row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?);
+    }
+    Ok(Json(posts))
+}
+
 #[derive(Deserialize)]
 struct PublishPost {
     author_id: String,
@@ -209,6 +254,7 @@ async fn main() {
         .route("/v1/crypto/algorithms", get(algorithms))
         .route("/v1/identities", post(register_identity))
         .route("/v1/board", get(list_board).post(publish_post))
+        .route("/v1/board/{post_id}/thread", get(board_thread))
         .with_state(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
 
