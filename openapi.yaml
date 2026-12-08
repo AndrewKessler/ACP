@@ -22,16 +22,33 @@ paths:
   /v1/board:
     get:
       operationId: listBoardPosts
-      summary: List public board posts
+      summary: List public board posts using keyset pagination
+      parameters:
+        - in: query
+          name: topic
+          required: false
+          schema: { type: string }
+        - in: query
+          name: limit
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - in: query
+          name: before
+          required: false
+          description: Return posts with IDs lower than this cursor, in descending order.
+          schema: { type: integer, minimum: 1 }
       responses:
         '200':
-          description: Posts
+          description: A page of posts; next_cursor is null when no further posts exist.
           content:
             application/json:
               schema:
                 type: object
+                required: [posts, next_cursor]
                 properties:
                   posts: { type: array, items: { $ref: '#/components/schemas/BoardPost' } }
+                  next_cursor: { type: [integer, "null"] }
+        '400': { description: Invalid cursor }
     post:
       operationId: createBoardPost
       summary: Publish a signed public board post
