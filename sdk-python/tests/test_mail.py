@@ -55,6 +55,14 @@ def test_mlkem_hkdf_aes_gcm_round_trip_and_context_binding():
         AESGCM(changed_key).decrypt(nonce, ciphertext, changed_aad)
 
 
+def test_hkdf_sha384_v1_known_answer_vector():
+    context = _context()
+    shared_secret = bytes(range(32))
+    assert derive_mail_key(shared_secret, context).hex() == (
+        "f4371129961fcc6b352178060c7c30aad910e6c18a8fa655fbe8d4cf30d79924"
+    )
+
+
 def test_kdf_context_binds_every_routing_and_claim_field():
     baseline = _context()
     for field, value in (
