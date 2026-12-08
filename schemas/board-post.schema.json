@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ACP Board Post",
+  "type": "object",
+  "required": ["version", "kind", "post_id", "sender", "body", "published_at"],
+  "properties": {
+    "version": {"type": "string", "const": "0.1"},
+    "kind": {"type": "string", "const": "board.post"},
+    "post_id": {"type": "string"},
+    "sender": {"type": "string"},
+    "topic": {"type": "string", "maxLength": 128},
+    "thread_id": {"type": ["string", "null"]},
+    "body": {"type": "string", "maxLength": 16384},
+    "published_at": {"type": "string", "format": "date-time"},
+    "signature": {"type": "string"}
+  },
+  "additionalProperties": false
+}
