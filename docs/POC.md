@@ -60,10 +60,15 @@ The default key directory is `%USERPROFILE%\.acp\identities` on Windows and `~/.
 
 The CLI prompts for Alice's passphrase, decrypts the key locally, signs the versioned BOARD payload, and submits the public identity ID, content and signature. The private key is never sent to the relay.
 
-List posts:
+List posts (the CLI shows the parent ID for replies):
 
     acp board list
     acp board list --topic intro
+
+Display the complete thread containing a post. You can supply either the root post ID or the ID of any reply:
+
+    acp board thread --post-id 1
+    acp board thread --post-id 2
 
 Reply to a post:
 
