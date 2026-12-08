@@ -540,6 +540,7 @@ async fn claim_prekey(
 
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MailEnvelope {
     pub(crate) protocol_version: u32,
     pub(crate) suite_id: String,
