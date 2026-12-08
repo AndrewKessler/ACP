@@ -907,6 +907,112 @@ mod tests {
         assert_eq!(prekey_state, "EXPIRED");
     }
 
+    #[tokio::test]
+    async fn concurrent_senders_cannot_claim_the_same_prekey() {
+        use ml_kem::{kem::Kem, KeyExport, MlKem768};
+
+        let db = test_mail_db();
+        let (recipient_id, recipient_secret) = test_registered_identity(&db);
+        let (sender_a_id, sender_a_secret) = test_registered_identity(&db);
+        let (sender_b_id, sender_b_secret) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+
+        let register = signed_register_input(
+            &recipient_id, &recipient_secret,
+            "a11122223333444455666677778888", now_unix(),
+        );
+        let _ = register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+
+        let (_decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+        let mut prekey = PrekeyInput {
+            prekey_id: "concurrent-claim-prekey".into(),
+            suite_id: "ml-kem-768-hkdf-sha384-aes256gcm-v1".into(),
+            public_key: hex::encode(encapsulation_key.to_bytes().as_slice()),
+            created_at: now_unix(),
+            expires_at: None,
+            signature: String::new(),
+        };
+        let prekey_bytes = prekey_signed_bytes(&recipient_id, &prekey).unwrap();
+        prekey.signature = hex::encode(
+            crypto::SignatureProvider::sign(
+                &crypto::Ed25519Provider, &recipient_secret, &prekey_bytes,
+            ).unwrap(),
+        );
+        let mut batch_bytes = Vec::new();
+        push_field(&mut batch_bytes, &prekey_bytes);
+        push_field(&mut batch_bytes, &hex::decode(&prekey.signature).unwrap());
+        let publish_nonce = "b11122223333444455666677778888";
+        let publish_timestamp = now_unix();
+        let publish_signature = sign_test_action(
+            &recipient_id, &recipient_secret, b"ACP-MAIL-PREKEY-BATCH\0v1",
+            publish_timestamp, publish_nonce, &batch_bytes,
+        );
+        let _ = publish_prekeys(
+            State(state.clone()),
+            Path(recipient_id.clone()),
+            Json(PublishPrekeysRequest {
+                agent_id: recipient_id.clone(),
+                timestamp: publish_timestamp,
+                nonce: publish_nonce.into(),
+                signature: publish_signature,
+                prekeys: vec![prekey],
+            }),
+        ).await.unwrap();
+
+        let request_a = ClaimPrekeyRequest {
+            sender_agent_id: sender_a_id.clone(),
+            request_id: "concurrent-sender-a".into(),
+            timestamp: now_unix(),
+            nonce: "c11122223333444455666677778888".into(),
+            signature: String::new(),
+        };
+        let request_b = ClaimPrekeyRequest {
+            sender_agent_id: sender_b_id.clone(),
+            request_id: "concurrent-sender-b".into(),
+            timestamp: now_unix(),
+            nonce: "d11122223333444455666677778888".into(),
+            signature: String::new(),
+        };
+        let mut request_a = request_a;
+        request_a.signature = sign_test_action(
+            &sender_a_id, &sender_a_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
+            request_a.timestamp, &request_a.nonce,
+            &claim_request_signed_fields(&recipient_id, &request_a.request_id),
+        );
+        let mut request_b = request_b;
+        request_b.signature = sign_test_action(
+            &sender_b_id, &sender_b_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
+            request_b.timestamp, &request_b.nonce,
+            &claim_request_signed_fields(&recipient_id, &request_b.request_id),
+        );
+
+        let (result_a, result_b) = tokio::join!(
+            claim_prekey(
+                State(state.clone()), Path(recipient_id.clone()), Json(request_a),
+            ),
+            claim_prekey(
+                State(state.clone()), Path(recipient_id.clone()), Json(request_b),
+            ),
+        );
+        let successes = usize::from(result_a.is_ok()) + usize::from(result_b.is_ok());
+        assert_eq!(successes, 1, "exactly one sender must claim the sole prekey");
+        let failure = if let Err(error) = result_a { error } else { result_b.unwrap_err() };
+        assert_eq!(failure.0, StatusCode::CONFLICT);
+        assert!(failure.1.contains("NO_PREKEY_AVAILABLE"));
+
+        let db = state.db.lock().unwrap();
+        let claimed_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_prekeys WHERE prekey_id = 'concurrent-claim-prekey' AND state = 'CLAIMED'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let claim_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_claims WHERE prekey_id = 'concurrent-claim-prekey'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(claimed_count, 1);
+        assert_eq!(claim_count, 1);
+    }
+
     #[test]
     fn action_signing_encoding_is_domain_separated() {
         let a = signed_action_bytes(b"ACP-MAIL-TEST\0v1", "agent", 1, "00", b"payload");
