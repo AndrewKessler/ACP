@@ -12,6 +12,7 @@ use ml_kem::{EncapsulationKey768, TryKeyInit};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_LEASE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -22,6 +23,9 @@ const CLAIM_SECONDS: i64 = 5 * 60;
 const AUTH_WINDOW_SECONDS: i64 = 5 * 60;
 const MAX_PREKEY_BATCH: usize = 100;
 const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
+const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
+const AES_256_GCM_NONCE_BYTES: usize = 12;
+const MAX_MAIL_CIPHERTEXT_BYTES: usize = 256 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -31,6 +35,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/mailboxes/:agent_id/lease/renew", post(renew_lease))
         .route("/v1/mailboxes/:agent_id/prekeys", post(publish_prekeys))
         .route("/v1/mailboxes/:agent_id/prekeys/claim", post(claim_prekey))
+        .route("/v1/mail", post(submit_mail))
 }
 
 fn now_unix() -> i64 {
@@ -533,6 +538,231 @@ async fn claim_prekey(
     })))
 }
 
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub(crate) struct MailEnvelope {
+    pub(crate) protocol_version: u32,
+    pub(crate) suite_id: String,
+    pub(crate) message_id: String,
+    pub(crate) sender_agent_id: String,
+    pub(crate) recipient_agent_id: String,
+    pub(crate) recipient_prekey_id: String,
+    pub(crate) prekey_claim_id: String,
+    pub(crate) created_at: i64,
+    pub(crate) requested_ttl_seconds: i64,
+    pub(crate) kem_ciphertext: String,
+    pub(crate) aead_nonce: String,
+    pub(crate) ciphertext: String,
+    pub(crate) signature: String,
+}
+
+#[derive(Serialize, Debug)]
+struct MailReceipt {
+    message_id: String,
+    sender_agent_id: String,
+    recipient_agent_id: String,
+    accepted_at: i64,
+    expires_at: i64,
+}
+
+pub(crate) fn envelope_signed_bytes(
+    envelope: &MailEnvelope,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    if envelope.protocol_version != 1 {
+        return Err((StatusCode::BAD_REQUEST, "unsupported MAIL protocol_version".into()));
+    }
+    let kem_ciphertext = decode_hex(&envelope.kem_ciphertext, "kem_ciphertext")?;
+    let nonce = decode_hex(&envelope.aead_nonce, "aead_nonce")?;
+    let ciphertext = decode_hex(&envelope.ciphertext, "ciphertext")?;
+    if kem_ciphertext.len() != ML_KEM_768_CIPHERTEXT_BYTES {
+        return Err((StatusCode::BAD_REQUEST, "kem_ciphertext must be exactly 1088 bytes".into()));
+    }
+    if nonce.len() != AES_256_GCM_NONCE_BYTES {
+        return Err((StatusCode::BAD_REQUEST, "aead_nonce must be exactly 12 bytes".into()));
+    }
+    if ciphertext.len() < 16 || ciphertext.len() > MAX_MAIL_CIPHERTEXT_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "ciphertext must be 16..262144 bytes".into()));
+    }
+    let mut out = b"ACP-MAIL-ENVELOPE\0v1".to_vec();
+    out.extend_from_slice(&envelope.protocol_version.to_be_bytes());
+    push_field(&mut out, envelope.suite_id.as_bytes());
+    push_field(&mut out, envelope.message_id.as_bytes());
+    push_field(&mut out, envelope.sender_agent_id.as_bytes());
+    push_field(&mut out, envelope.recipient_agent_id.as_bytes());
+    push_field(&mut out, envelope.recipient_prekey_id.as_bytes());
+    push_field(&mut out, envelope.prekey_claim_id.as_bytes());
+    out.extend_from_slice(&envelope.created_at.to_be_bytes());
+    out.extend_from_slice(&envelope.requested_ttl_seconds.to_be_bytes());
+    push_field(&mut out, &kem_ciphertext);
+    push_field(&mut out, &nonce);
+    push_field(&mut out, &ciphertext);
+    Ok(out)
+}
+
+fn envelope_hash(signed_bytes: &[u8], signature: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"ACP-MAIL-ENVELOPE-HASH\0v1");
+    hash.update(signed_bytes);
+    hash.update((signature.len() as u64).to_be_bytes());
+    hash.update(signature);
+    hex::encode(hash.finalize())
+}
+
+async fn submit_mail(
+    State(state): State<AppState>,
+    Json(input): Json<MailEnvelope>,
+) -> Result<(StatusCode, Json<MailReceipt>), (StatusCode, String)> {
+    const SUITE_ID: &str = "ml-kem-768-hkdf-sha384-aes256gcm-v1";
+    if input.protocol_version != 1
+        || input.suite_id != SUITE_ID
+        || input.message_id.trim().is_empty()
+        || input.message_id.len() > 128
+        || input.sender_agent_id.trim().is_empty()
+        || input.sender_agent_id.len() > 256
+        || input.recipient_agent_id.trim().is_empty()
+        || input.recipient_agent_id.len() > 256
+        || input.recipient_prekey_id.trim().is_empty()
+        || input.recipient_prekey_id.len() > 128
+        || input.prekey_claim_id.trim().is_empty()
+        || input.prekey_claim_id.len() > 128
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid MAIL envelope metadata or suite".into()));
+    }
+    if !(60..=MAX_TTL_SECONDS).contains(&input.requested_ttl_seconds) {
+        return Err((StatusCode::BAD_REQUEST, "requested_ttl_seconds must be 60..604800".into()));
+    }
+    let signed = envelope_signed_bytes(&input)?;
+    let signature = decode_hex(&input.signature, "signature")?;
+    let signature_hash = envelope_hash(&signed, &signature);
+
+    let mut db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    let (algorithm, public_hex): (String, String) = db.query_row(
+        "SELECT algorithm, public_key FROM identities WHERE agent_id = ?1",
+        params![input.sender_agent_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+      .ok_or((StatusCode::UNAUTHORIZED, "sender identity is not registered".into()))?;
+    let public_key = decode_hex(&public_hex, "registered sender public key")?;
+    let provider = crypto::providers().into_iter()
+        .find(|provider| provider.info().id == algorithm)
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "sender signature algorithm unavailable".into()))?;
+    provider.verify(&public_key, &signed, &signature)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid MAIL envelope signature".into()))?;
+
+    // Check idempotency before claim expiry: a lost HTTP response must not make an
+    // already accepted, byte-identical envelope impossible to retry.
+    let existing: Option<(String, String, i64, i64)> = db.query_row(
+        "SELECT sender_agent_id, envelope_hash, accepted_at, expires_at
+         FROM mail_messages WHERE message_id = ?1",
+        params![input.message_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some((sender_id, existing_hash, accepted_at, expires_at)) = existing {
+        if sender_id == input.sender_agent_id && existing_hash == signature_hash {
+            return Ok((StatusCode::OK, Json(MailReceipt {
+                message_id: input.message_id,
+                sender_agent_id: input.sender_agent_id,
+                recipient_agent_id: input.recipient_agent_id,
+                accepted_at,
+                expires_at,
+            })));
+        }
+        return Err((StatusCode::CONFLICT, "MESSAGE_ID_CONFLICT".into()));
+    }
+
+    let now = now_unix();
+    if input.created_at < now - AUTH_WINDOW_SECONDS || input.created_at > now + AUTH_WINDOW_SECONDS {
+        return Err((StatusCode::UNAUTHORIZED, "envelope created_at outside allowed window".into()));
+    }
+    let (mailbox_state, lease_expires_at, recipient_max_ttl): (String, i64, i64) = db.query_row(
+        "SELECT state, lease_expires_at, max_ttl_seconds FROM mailboxes WHERE agent_id = ?1",
+        params![input.recipient_agent_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+     .ok_or((StatusCode::NOT_FOUND, "recipient mailbox not found".into()))?;
+    if mailbox_state != "ACTIVE" {
+        return Err((StatusCode::CONFLICT, "recipient mailbox is not ACTIVE".into()));
+    }
+    let lease_remaining = lease_expires_at - now;
+    if lease_remaining <= 0 {
+        refresh_mailbox_state(&db, &input.recipient_agent_id, now)?;
+        return Err((StatusCode::CONFLICT, "recipient mailbox lease has expired".into()));
+    }
+
+    let claim: Option<(String, String, i64, Option<String>, String, String, String)> = db.query_row(
+        "SELECT c.sender_agent_id, c.prekey_id, c.expires_at, c.message_id,
+                p.agent_id, p.state, p.suite_id
+         FROM mail_claims c JOIN mail_prekeys p ON p.prekey_id = c.prekey_id
+         WHERE c.claim_id = ?1",
+        params![input.prekey_claim_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (claim_sender, claim_prekey, claim_expires, claim_message, prekey_owner, prekey_state, prekey_suite) =
+        claim.ok_or((StatusCode::CONFLICT, "INVALID_PREKEY_CLAIM".into()))?;
+    if claim_sender != input.sender_agent_id
+        || claim_prekey != input.recipient_prekey_id
+        || prekey_owner != input.recipient_agent_id
+        || prekey_suite != input.suite_id
+    {
+        return Err((StatusCode::UNAUTHORIZED, "PREKEY_CLAIM_BINDING_MISMATCH".into()));
+    }
+    if claim_message.is_some() || claim_expires <= now || prekey_state != "CLAIMED" {
+        return Err((StatusCode::CONFLICT, "PREKEY_CLAIM_UNAVAILABLE".into()));
+    }
+
+    let effective_ttl = input.requested_ttl_seconds
+        .min(recipient_max_ttl)
+        .min(MAX_TTL_SECONDS)
+        .min(lease_remaining);
+    if effective_ttl <= 0 {
+        return Err((StatusCode::CONFLICT, "recipient mailbox has no remaining lease".into()));
+    }
+    let accepted_at = now;
+    let expires_at = accepted_at + effective_ttl;
+    let envelope_json = serde_json::to_string(&input)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let bound = tx.execute(
+        "UPDATE mail_claims SET message_id = ?2
+         WHERE claim_id = ?1 AND sender_agent_id = ?3 AND message_id IS NULL AND expires_at > ?4",
+        params![input.prekey_claim_id, input.message_id, input.sender_agent_id, now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if bound != 1 {
+        return Err((StatusCode::CONFLICT, "PREKEY_CLAIM_UNAVAILABLE".into()));
+    }
+    let consumed = tx.execute(
+        "UPDATE mail_prekeys SET state = 'CONSUMED'
+         WHERE prekey_id = ?1 AND agent_id = ?2 AND state = 'CLAIMED'",
+        params![input.recipient_prekey_id, input.recipient_agent_id],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if consumed != 1 {
+        return Err((StatusCode::CONFLICT, "PREKEY_CLAIM_UNAVAILABLE".into()));
+    }
+    tx.execute(
+        "INSERT INTO mail_messages
+         (message_id, sender_agent_id, recipient_agent_id, prekey_id, claim_id,
+          envelope_json, envelope_hash, accepted_at, expires_at, acked_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+        params![input.message_id, input.sender_agent_id, input.recipient_agent_id,
+            input.recipient_prekey_id, input.prekey_claim_id, envelope_json,
+            signature_hash, accepted_at, expires_at],
+    ).map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            (StatusCode::CONFLICT, "MESSAGE_ID_CONFLICT".into())
+        } else { (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
+    })?;
+    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((StatusCode::CREATED, Json(MailReceipt {
+        message_id: input.message_id,
+        sender_agent_id: input.sender_agent_id,
+        recipient_agent_id: input.recipient_agent_id,
+        accepted_at,
+        expires_at,
+    })))
+}
+
 pub fn schema_sql() -> &'static str {
     "CREATE TABLE IF NOT EXISTS mailboxes (
          agent_id TEXT PRIMARY KEY REFERENCES identities(agent_id),
@@ -579,7 +809,21 @@ pub fn schema_sql() -> &'static str {
          expires_at INTEGER NOT NULL,
          message_id TEXT UNIQUE,
          UNIQUE(sender_agent_id, request_id)
-     );"
+     );
+     CREATE TABLE IF NOT EXISTS mail_messages (
+         message_id TEXT PRIMARY KEY,
+         sender_agent_id TEXT NOT NULL REFERENCES identities(agent_id),
+         recipient_agent_id TEXT NOT NULL REFERENCES mailboxes(agent_id),
+         prekey_id TEXT NOT NULL REFERENCES mail_prekeys(prekey_id),
+         claim_id TEXT NOT NULL UNIQUE REFERENCES mail_claims(claim_id),
+         envelope_json TEXT NOT NULL,
+         envelope_hash TEXT NOT NULL,
+         accepted_at INTEGER NOT NULL,
+         expires_at INTEGER NOT NULL,
+         acked_at INTEGER
+     );
+     CREATE INDEX IF NOT EXISTS idx_mail_messages_inbox
+         ON mail_messages(recipient_agent_id, acked_at, expires_at, accepted_at);"
 }
 
 #[cfg(test)]
