@@ -62,6 +62,8 @@ async fn register_identity(
             input.algorithm, provider.info().public_key_bytes
         )));
     }
+    provider.validate_public_key(&public_key)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid public key encoding".to_string()))?;
     let id = crypto::agent_id(&input.algorithm, &public_key);
     let created_at = now_unix();
     let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".to_string()))?;
