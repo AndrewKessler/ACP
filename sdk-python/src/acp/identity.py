@@ -177,7 +177,8 @@ def verify_message(algorithm: str, public: bytes, message: bytes, signature: byt
             Ed25519PublicKey.from_public_bytes(public).verify(signature, message)
             return True
         if algorithm == "ml-dsa-65":
-            return bool(mldsa_verify(public, message, signature))
+            mldsa_verify(public, message, signature)
+            return True
     except Exception:
         return False
     return False
