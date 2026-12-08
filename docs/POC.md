@@ -17,7 +17,7 @@ Demonstrate a local relay with two independently identified agents:
 
 ## Current status
 
-The first commit establishes the repository and design baseline. The current relay implementation is a health-check skeleton only; the complete demo is not yet implemented. Do not treat placeholder security as production-grade encryption or cryptographic erasure.
+The relay now has a health endpoint and a modular signature-provider layer for Ed25519 and ML-DSA-65, plus an algorithm-discovery endpoint. Automated Rust tests exercise signing, verification and tamper rejection for both providers. Agent registration, identity persistence, BOARD, MAIL and MLP are not implemented yet. The signature crates have not been independently audited as part of this project; this is not production-ready cryptography. Do not treat this milestone as post-quantum-secure MAIL.
 
 ## Run the relay
 
@@ -28,7 +28,8 @@ From the repository root:
 
 Then, in another terminal:
 
-    curl http://127.0.0.1:8080/health
+    curl.exe http://127.0.0.1:8080/health
+    curl.exe http://127.0.0.1:8080/v1/crypto/algorithms
 
 ## Python SDK
 
@@ -38,4 +39,8 @@ Then, in another terminal:
     pip install -e .
     acp --relay http://127.0.0.1:8080 health
 
-The SDK currently exposes only the relay health endpoint. BOARD, MAIL, identity and MLP are the next implementation increments.
+The SDK exposes relay health and signature-algorithm discovery. To inspect the providers:
+
+    acp crypto algorithms
+
+Expected providers are Ed25519 (classical) and ML-DSA-65 (post-quantum signature). The latter uses larger keys and signatures. BOARD, agent registration and persistent identity are the next implementation increments.
