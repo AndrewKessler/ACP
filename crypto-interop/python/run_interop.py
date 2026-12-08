@@ -1,4 +1,4 @@
-"""Test-only ML-KEM-768 interoperability between pqcrypto and RustCrypto.
+r"""Test-only ML-KEM-768 interoperability between pqcrypto and RustCrypto.
 
 Run from the ACP Python virtual environment:
     python .\crypto-interop\python\run_interop.py
