@@ -33,9 +33,12 @@ class ACPClient:
         self, topic: str | None = None, limit: int = 50, before: int | None = None,
     ) -> dict[str, Any]:
         """Return a page of BOARD posts and a keyset cursor for the next page."""
-        response = await self._http.get(
-            "/v1/board", params={"topic": topic, "limit": limit, "before": before},
-        )
+        params: dict[str, Any] = {"limit": limit}
+        if topic is not None:
+            params["topic"] = topic
+        if before is not None:
+            params["before"] = before
+        response = await self._http.get("/v1/board", params=params)
         response.raise_for_status()
         return response.json()
 
