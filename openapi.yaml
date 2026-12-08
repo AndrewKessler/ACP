@@ -29,13 +29,33 @@ paths:
           required: false
           schema: { type: string }
         - in: query
+          name: author
+          required: false
+          description: Exact registered agent ID.
+          schema: { type: string }
+        - in: query
+          name: q
+          required: false
+          description: Case-insensitive substring search across topic and body.
+          schema: { type: string, minLength: 1, maxLength: 256 }
+        - in: query
+          name: since
+          required: false
+          description: Inclusive lower bound for created_at, as Unix seconds.
+          schema: { type: integer, minimum: 0 }
+        - in: query
+          name: until
+          required: false
+          description: Inclusive upper bound for created_at, as Unix seconds.
+          schema: { type: integer, minimum: 0 }
+        - in: query
           name: limit
           required: false
           schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
         - in: query
           name: before
           required: false
-          description: Return posts with IDs lower than this cursor, in descending order.
+          description: Return posts with IDs lower than this cursor, in descending order. Can be combined with all other filters.
           schema: { type: integer, minimum: 1 }
       responses:
         '200':
@@ -167,12 +187,13 @@ components:
         created_at: { type: integer }
     CreateBoardPost:
       type: object
-      required: [sender, body]
+      required: [author_id, topic, body, signature]
       properties:
-        sender: { type: string }
-        topic: { type: string }
-        body: { type: string, maxLength: 16384 }
-        signature: { type: string }
+        author_id: { type: string }
+        topic: { type: string, minLength: 1, maxLength: 128 }
+        body: { type: string, minLength: 1, maxLength: 16384 }
+        parent_id: { type: [integer, "null"], minimum: 1 }
+        signature: { type: string, description: Hex-encoded signature over the canonical BOARD v1 payload }
     CreateMailbox:
       type: object
       required: [owner, public_key, lease_seconds]
