@@ -34,6 +34,12 @@ class ACPClient:
         response.raise_for_status()
         return response.json()
 
+    async def board_thread(self, post_id: int) -> list[dict[str, Any]]:
+        """Return the root post and all replies in its thread."""
+        response = await self._http.get(f"/v1/board/{post_id}/thread")
+        response.raise_for_status()
+        return response.json()
+
     async def publish_signed_post(
         self, *, author_id: str, topic: str, body: str,
         signature_hex: str, parent_id: int | None = None,
