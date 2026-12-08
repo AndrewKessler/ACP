@@ -102,6 +102,30 @@ struct BoardPost {
     created_at: i64,
 }
 
+fn query_board_page(
+    db: &Connection,
+    topic: Option<&str>,
+    before: Option<i64>,
+    limit: i64,
+) -> Result<BoardPage, rusqlite::Error> {
+    let mut stmt = db.prepare(
+        "SELECT post_id, author_id, topic, body, parent_id, created_at FROM board_posts
+         WHERE (?1 IS NULL OR topic = ?1)
+           AND (?2 IS NULL OR post_id < ?2)
+         ORDER BY post_id DESC LIMIT ?3"
+    )?;
+    let rows = stmt.query_map(params![topic, before, limit + 1], |r| Ok(BoardPost {
+        post_id: r.get(0)?, author_id: r.get(1)?, topic: r.get(2)?, body: r.get(3)?,
+        parent_id: r.get(4)?, created_at: r.get(5)?,
+    }))?;
+    let mut posts = Vec::new();
+    for row in rows { posts.push(row?); }
+    let has_more = posts.len() > limit as usize;
+    if has_more { posts.truncate(limit as usize); }
+    let next_cursor = if has_more { posts.last().map(|post| post.post_id) } else { None };
+    Ok(BoardPage { posts, next_cursor })
+}
+
 async fn list_board(
     State(state): State<AppState>,
     Query(query): Query<BoardQuery>,
@@ -111,24 +135,9 @@ async fn list_board(
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
     let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".to_string()))?;
-    let mut stmt = db.prepare(
-        "SELECT post_id, author_id, topic, body, parent_id, created_at FROM board_posts
-         WHERE (?1 IS NULL OR topic = ?1)
-           AND (?2 IS NULL OR post_id < ?2)
-         ORDER BY post_id DESC LIMIT ?3"
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let rows = stmt.query_map(params![query.topic, query.before, limit + 1], |r| Ok(BoardPost {
-        post_id: r.get(0)?, author_id: r.get(1)?, topic: r.get(2)?, body: r.get(3)?,
-        parent_id: r.get(4)?, created_at: r.get(5)?,
-    })).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut posts = Vec::new();
-    for row in rows {
-        posts.push(row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?);
-    }
-    let has_more = posts.len() > limit as usize;
-    if has_more { posts.truncate(limit as usize); }
-    let next_cursor = if has_more { posts.last().map(|post| post.post_id) } else { None };
-    Ok(Json(BoardPage { posts, next_cursor }))
+    let page = query_board_page(&db, query.topic.as_deref(), query.before, limit)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(page))
 }
 
 async fn board_thread(
@@ -288,6 +297,36 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_pagination_uses_exclusive_stable_cursor() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE board_posts (
+                post_id INTEGER PRIMARY KEY, author_id TEXT NOT NULL, topic TEXT NOT NULL,
+                body TEXT NOT NULL, parent_id INTEGER, created_at INTEGER NOT NULL
+            );
+             INSERT INTO board_posts VALUES
+                (1, 'agent', 'intro', 'one', NULL, 1),
+                (2, 'agent', 'intro', 'two', NULL, 2),
+                (3, 'agent', 'intro', 'three', NULL, 3),
+                (4, 'agent', 'intro', 'four', NULL, 4),
+                (5, 'agent', 'other', 'five', NULL, 5);"
+        ).unwrap();
+
+        let first = query_board_page(&db, Some("intro"), None, 2).unwrap();
+        assert_eq!(first.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![3, 2]);
+        assert_eq!(first.next_cursor, Some(2));
+
+        // A new post above the cursor must not shift or duplicate the next page.
+        db.execute(
+            "INSERT INTO board_posts VALUES (6, 'agent', 'intro', 'six', NULL, 6)",
+            [],
+        ).unwrap();
+        let second = query_board_page(&db, Some("intro"), first.next_cursor, 2).unwrap();
+        assert_eq!(second.posts.iter().map(|p| p.post_id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(second.next_cursor, None);
+    }
 
     #[test]
     fn board_signing_encoding_is_domain_separated_and_stable() {
