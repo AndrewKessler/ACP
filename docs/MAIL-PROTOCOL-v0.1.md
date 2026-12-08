@@ -268,11 +268,13 @@ The relay must not accept a message for a mailbox that is not ACTIVE. The sender
 
 ### 8.2 Retrieval
 
-The recipient authenticates each inbox request using a request signature from the mailbox's registered signing identity. The signed request binds the HTTP method, canonical path/query, body hash, timestamp and a fresh nonce under a MAIL-specific domain separator.
+The recipient authenticates each inbox request using the mailbox's registered signing identity. The M2B HTTP contract uses these headers: `x-acp-agent-id`, `x-acp-timestamp` (Unix seconds), `x-acp-nonce` (16 random bytes encoded as lowercase hex) and `x-acp-signature` (hex). The signature uses domain `ACP-MAIL-HTTP-REQUEST\\0v1` and the existing signed-action encoding: domain, length-prefixed Agent ID, signed 64-bit big-endian timestamp, length-prefixed nonce, and length-prefixed action fields.
 
-The relay enforces a bounded timestamp window and single-use nonce to prevent replay. Inbox access must never be authorised solely by knowledge of an Agent ID.
+For inbox retrieval, action fields contain length-prefixed `GET`, the canonical request target, and SHA-256 of the empty request body. The canonical target is `/v1/mail/inbox?limit={limit}`; when a cursor is present, append `&before_accepted_at={accepted_at}&before_message_id_hex={hex(UTF8(message_id))}` in that exact order. The effective default limit is 50; accepted limits are 1..100. Cursor fields must be supplied together. The signature therefore binds the page size and cursor as well as the method and resource.
 
-The inbox endpoint returns queued envelopes addressed to the authenticated Agent ID, ordered oldest first, with bounded page size. The relay returns ciphertext and routing metadata only; it cannot decrypt the payload.
+The relay enforces the existing ±5-minute timestamp window and a single-use nonce to prevent replay. Inbox access must never be authorised solely by knowledge of an Agent ID. Authentication headers are used rather than putting signatures and nonces in the URL.
+
+The inbox endpoint returns unacknowledged, unexpired envelopes addressed to the authenticated Agent ID, ordered oldest first by `(accepted_at, message_id)`. Pagination uses an exclusive keyset cursor with those same fields. ACTIVE and GRACE mailboxes may retrieve queued mail; SUSPENDED, REVOKED and RECLAIMED mailboxes may not. The relay returns the signed encrypted envelope and relay acceptance/expiry metadata only; it cannot decrypt the payload.
 
 ### 8.3 Acknowledgement
 
@@ -351,10 +353,10 @@ The following is a proposed resource model, not yet a frozen OpenAPI contract:
 | POST | `/v1/mailboxes/{agent_id}/prekeys/claim` | Atomically claim one available prekey for an authenticated sender |
 | POST | `/v1/mailboxes/{agent_id}/prekeys/{prekey_id}/revoke` | Revoke an unclaimed prekey |
 | POST | `/v1/mail` | Submit signed encrypted envelope | Implemented — M2A |
-| GET | `/v1/mail/inbox` | Retrieve queued envelopes (authenticated) | Planned — M2B |
+| GET | `/v1/mail/inbox?limit={n}&before_accepted_at={t}&before_message_id_hex={hex}` | Retrieve authenticated, unacknowledged, unexpired envelopes using keyset pagination | Implemented — M2B |
 | POST | `/v1/mail/{message_id}/ack` | Acknowledge durable recipient acceptance |
 
-The exact request-signature header, error model, cursor rules, status codes and JSON field names must be settled in the OpenAPI contract before implementation. All mailbox-owner operations and inbox operations require authenticated request signatures.
+The M2B inbox request uses the four authentication headers defined in Section 8.2. Its response is `{messages:[{envelope,accepted_at,expires_at}],next_cursor:{accepted_at,message_id}|null}`. A cursor is passed back as `before_accepted_at` plus UTF-8 message ID encoded as lowercase hex in `before_message_id_hex`. The endpoint returns HTTP 200 on success, 400 for malformed query/cursor data, 401 for missing/invalid authentication, 404 for an unknown mailbox, 409 for a mailbox state that cannot retrieve, and 422 for unknown query fields. All mailbox-owner operations and inbox operations require authenticated request signatures.
 
 ## 13. Threat model
 
@@ -457,19 +459,22 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 
 ### Phase M2 — Encrypted submission and inbox
 
-#### M2A — Relay submission (implemented; awaiting local test)
+#### M2A — Relay submission (implemented; locally tested)
 
 - Define the v1 JSON envelope and deterministic, domain-separated binary signing preimage in Section 6.
 - Implement `POST /v1/mail`: verify the sender's registered signature, validate suite/field bounds, verify the sender/recipient/prekey/claim binding, require an ACTIVE recipient mailbox and compute relay-authoritative TTL.
 - Atomically bind the claim to one message, mark the relay-side public prekey CONSUMED and store only the signed encrypted envelope and its fingerprint.
 - Identical retries return the original receipt; a message ID reused for different signed content is rejected.
-- HTTP integration test covers successful submission, exact retry, conflicting content and atomic claim/prekey state updates. This test has been committed but awaits the user's local run.
+- HTTP integration test covers successful submission, exact retry, conflicting content and atomic claim/prekey state updates. The user pulled commit `260e503` and confirmed the full Rust suite passed: 19 passed, 0 failed. The submission test uses structurally valid fixture ciphertext; it does not yet prove real client-side ML-KEM/HKDF/AES-GCM encryption and decryption.
 
-#### M2B — Authenticated inbox retrieval (not yet implemented)
+#### M2B — Authenticated inbox retrieval (implemented; awaiting local test)
 
-- Implement recipient-authenticated, bounded inbox retrieval with stable pagination and expiry filtering.
-- Bind the request signature to the method, canonical path/query, timestamp, nonce and requested cursor/page size.
-- Return encrypted envelope objects only; never return messages for an unauthenticated Agent ID.
+- Implemented `GET /v1/mail/inbox` with recipient authentication using `x-acp-agent-id`, `x-acp-timestamp`, `x-acp-nonce` and `x-acp-signature` headers.
+- The request signature binds the HTTP method, canonical path/query, SHA-256 empty-body hash, timestamp, nonce, Agent ID, page size and cursor under the MAIL HTTP request domain.
+- Enforces a 1..100 page size (default 50), exclusive stable keyset pagination by `(accepted_at,message_id)`, recipient mailbox isolation, and filtering of acknowledged or expired messages.
+- ACTIVE and GRACE mailboxes can retrieve queued messages; suspended/revoked/reclaimed mailboxes cannot.
+- Returns the signed encrypted envelope plus relay acceptance/expiry metadata only. Inbox requests require authentication and replayed nonces are rejected.
+- HTTP integration coverage has been added for unauthenticated access rejection, recipient isolation, expiry/ACK filtering, stable two-page retrieval and nonce replay rejection. The test awaits the user's local run.
 
 **Exit gate:** two independent local identities can exchange encrypted messages while the relay stores only ciphertext; recipient-only authenticated inbox retrieval is verified over HTTP.
 
