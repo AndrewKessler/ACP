@@ -376,7 +376,9 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 ### Phase M0 — Specification and cryptographic validation
 
 - Freeze the envelope schema and deterministic encoding.
-- Select and verify Rust/Python ML-KEM-768, HKDF-SHA-384, AES-256-GCM and ML-DSA-65 library support.
+- Evaluate Rust ML-KEM-768 candidates (`pqcrypto-mlkem` and RustCrypto `ml-kem`) against the existing Python `pqcrypto` ML-KEM API; verify FIPS 203 conformance, supported targets/toolchains, key serialisation, zeroisation behaviour, maintenance and audit status before selecting the implementation.
+- Verify Rust/Python ML-KEM-768 interoperability with cross-language known-answer tests before integrating it into the relay or SDK.
+- Select and verify HKDF-SHA-384, AES-256-GCM and ML-DSA-65 library support.
 - Define request-signature canonicalisation and replay protection.
 - Produce cross-language known-answer and envelope test vectors.
 - Validate one-time prekey claim atomicity, non-reuse, expiry and deletion lifecycle.
