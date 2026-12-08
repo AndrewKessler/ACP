@@ -444,6 +444,7 @@ mod tests {
         body: Option<serde_json::Value>,
     ) -> (StatusCode, serde_json::Value) {
         use axum::body::{to_bytes, Body};
+        use axum::http::Request;
         use tower::ServiceExt;
 
         let mut builder = Request::builder().method(method).uri(uri);
@@ -461,7 +462,7 @@ mod tests {
         let value = if bytes.is_empty() {
             serde_json::Value::Null
         } else {
-            serde_json::from_slice(&bytes).unwrap()
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).to_string()))
         };
         (status, value)
     }
