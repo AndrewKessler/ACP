@@ -797,8 +797,7 @@ async fn submit_mail(
     const SUITE_ID: &str = "ml-kem-768-hkdf-sha384-aes256gcm-v1";
     if input.protocol_version != 1
         || input.suite_id != SUITE_ID
-        || input.message_id.trim().is_empty()
-        || input.message_id.len() > 128
+        || !valid_path_message_id(&input.message_id)
         || input.sender_agent_id.trim().is_empty()
         || input.sender_agent_id.len() > 256
         || input.recipient_agent_id.trim().is_empty()
@@ -1701,4 +1700,77 @@ mod tests {
         assert_eq!(first, 1);
         assert_eq!(second, 0);
     }
+    #[tokio::test]
+    async fn authenticated_mail_ack_is_idempotent_and_cleanup_retains_tombstone() {
+        let db = test_mail_db();
+        let (recipient_id, recipient_secret) = test_registered_identity(&db);
+        let (sender_id, _sender_secret) = test_registered_identity(&db);
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+             VALUES (?1, 'ACTIVE', ?2, ?3, 604800, ?4, ?4)",
+            params![recipient_id, now_unix() + 3600, now_unix() + 3600 + GRACE_SECONDS, now_unix()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id, agent_id, suite_id, public_key, created_at, signature, state)
+             VALUES ('ack-prekey-1', ?1, 'ml-kem-768-hkdf-sha384-aes256gcm-v1', '00', ?2, '00', 'CONSUMED')",
+            params![recipient_id, now_unix()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_claims
+             (claim_id, prekey_id, sender_agent_id, request_id, claimed_at, expires_at, message_id)
+             VALUES ('ack-claim-1', 'ack-prekey-1', ?1, 'ack-claim-request', ?2, ?3, 'ack-message-1')",
+            params![sender_id, now_unix(), now_unix() + 300],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_messages
+             (message_id, sender_agent_id, recipient_agent_id, prekey_id, claim_id,
+              envelope_json, envelope_hash, accepted_at, expires_at, acked_at)
+             VALUES ('ack-message-1', ?1, ?2, 'ack-prekey-1', 'ack-claim-1',
+              '{}', 'fixture-hash', ?3, ?4, NULL)",
+            params![sender_id, recipient_id, now_unix(), now_unix() + 3600],
+        ).unwrap();
+
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+        let invoke = |nonce: &str| {
+            let timestamp = now_unix();
+            let signature = sign_test_action(
+                &recipient_id, &recipient_secret, b"ACP-MAIL-HTTP-REQUEST\\0v1",
+                timestamp, nonce, &ack_request_fields("ack-message-1"),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert("x-acp-agent-id", recipient_id.parse().unwrap());
+            headers.insert("x-acp-timestamp", timestamp.to_string().parse().unwrap());
+            headers.insert("x-acp-nonce", nonce.parse().unwrap());
+            headers.insert("x-acp-signature", signature.parse().unwrap());
+            (timestamp, headers)
+        };
+
+        let (_, headers1) = invoke("a1112233445566778899aabbccddeeff");
+        let first = ack_mail(
+            State(state.clone()), Path("ack-message-1".into()), headers1,
+        ).await.unwrap();
+        let first_acked_at = first.0.acked_at;
+
+        let (_, headers2) = invoke("b1112233445566778899aabbccddeeff");
+        let second = ack_mail(
+            State(state.clone()), Path("ack-message-1".into()), headers2,
+        ).await.unwrap();
+        assert_eq!(second.0.acked_at, first_acked_at);
+
+        let db = state.db.lock().unwrap();
+        let live_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_messages WHERE message_id='ack-message-1'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let tombstone: (String, Option<i64>) = db.query_row(
+            "SELECT reason, acked_at FROM mail_message_tombstones WHERE message_id='ack-message-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(live_count, 0);
+        assert_eq!(tombstone.0, "ACKED");
+        assert_eq!(tombstone.1, Some(first_acked_at));
+    }
+
 }
