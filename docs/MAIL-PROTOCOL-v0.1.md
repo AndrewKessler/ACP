@@ -89,9 +89,9 @@ Proposed v0.1 cryptographic suite:
 
 For each message, the sender encapsulates to the recipient's current ML-KEM public key, derives a fresh 256-bit AEAD key from the KEM shared secret and protocol context, and encrypts the payload with a fresh 96-bit GCM nonce. The KEM ciphertext, nonce and AEAD ciphertext are carried in the envelope.
 
-The HKDF context must be domain-separated and bind at least the protocol name/version, suite identifier, message ID, sender Agent ID, recipient Agent ID and recipient KEM key identifier. The exact byte encoding is part of the wire-format specification and must have cross-language test vectors before implementation is considered complete.
+The HKDF context must be domain-separated and bind at least the protocol name/version, suite identifier, message ID, sender Agent ID, recipient Agent ID and recipient KEM key identifier. The exact byte encoding is part of the wire-format specification and must have cross-language test vectors before implementation is considered complete. The sender signature covers every sender-controlled envelope field except the signature field itself; relay-assigned receipt fields are not part of the envelope.
 
-The sender signs the canonical envelope representation, including all routing metadata, KEM fields, nonce and ciphertext. The relay verifies this signature before accepting the envelope; the recipient verifies it again before treating the decrypted content as authentic.
+The sender signs the canonical envelope representation, including all sender-controlled routing metadata, requested TTL, KEM fields, nonce and ciphertext; the signature field itself is excluded from the signed preimage. The relay verifies this signature before accepting the envelope, computes and stores its own authoritative `accepted_at` and `expires_at` values, and returns those values in the submission receipt. The recipient verifies the sender signature again before treating the decrypted content as authentic.
 
 **Important limitation:** ML-KEM-768 provides post-quantum key establishment, and AES-256-GCM provides symmetric confidentiality/integrity. This design does not provide forward secrecy against later compromise of the recipient's long-term ML-KEM private key: an attacker who recorded envelopes and later obtains that private key may be able to decrypt those historical messages. Key rotation limits exposure for future traffic but does not retroactively protect recorded messages.
 
@@ -126,7 +126,7 @@ A v0.1 envelope contains at least:
 | `recipient_agent_id` | Destination mailbox |
 | `recipient_kem_key_id` | Recipient key used for encapsulation |
 | `created_at` | Sender creation time (Unix seconds) |
-| `expires_at` | Relay-enforced expiry time (Unix seconds) |
+| `requested_ttl_seconds` | Sender-requested maximum queue lifetime; relay applies policy caps |
 | `kem_ciphertext` | ML-KEM encapsulation ciphertext |
 | `aead_nonce` | AES-GCM nonce |
 | `ciphertext` | Encrypted payload and authentication tag |
@@ -226,7 +226,7 @@ Concurrent inbox polling may return duplicates. This is acceptable for v0.1; cli
 
 ## 9. TTL, retention and deletion
 
-The relay computes the accepted expiry and does not trust a sender-supplied expiry without validation.
+The relay computes the accepted expiry from the sender-signed `requested_ttl_seconds`; it does not trust a sender-supplied absolute expiry. The relay's `accepted_at` and `expires_at` values are server-side receipt/storage metadata, not sender-signed envelope fields.
 
 For a submission accepted at time `t`:
 
