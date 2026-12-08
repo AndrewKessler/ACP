@@ -26,6 +26,7 @@ const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
 const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
 const AES_256_GCM_NONCE_BYTES: usize = 12;
 const MAX_MAIL_CIPHERTEXT_BYTES: usize = 256 * 1024;
+const TOMBSTONE_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -37,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/mailboxes/:agent_id/prekeys/claim", post(claim_prekey))
         .route("/v1/mail", post(submit_mail))
         .route("/v1/mail/inbox", get(mail_inbox))
+        .route("/v1/mail/:message_id/ack", post(ack_mail))
 }
 
 fn now_unix() -> i64 {
@@ -660,7 +662,7 @@ async fn mail_inbox(
         query.before_accepted_at,
         query.before_message_id_hex.as_deref(),
     );
-    let db = state.db.lock()
+    let mut db = state.db.lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
     verify_action(
         &db,
@@ -673,6 +675,7 @@ async fn mail_inbox(
     )?;
 
     let now = now_unix();
+    cleanup_mail(&mut db, now)?;
     refresh_mailbox_state(&db, agent_id, now)?;
     let mailbox_state: Option<String> = db.query_row(
         "SELECT state FROM mailboxes WHERE agent_id = ?1",
@@ -815,6 +818,7 @@ async fn submit_mail(
     let signature_hash = envelope_hash(&signed, &signature);
 
     let mut db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    cleanup_mail(&mut db, now_unix())?;
     let (algorithm, public_hex): (String, String) = db.query_row(
         "SELECT algorithm, public_key FROM identities WHERE agent_id = ?1",
         params![input.sender_agent_id],
@@ -837,6 +841,24 @@ async fn submit_mail(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some((sender_id, existing_hash, accepted_at, expires_at)) = existing {
+        if sender_id == input.sender_agent_id && existing_hash == signature_hash {
+            return Ok((StatusCode::OK, Json(MailReceipt {
+                message_id: input.message_id,
+                sender_agent_id: input.sender_agent_id,
+                recipient_agent_id: input.recipient_agent_id,
+                accepted_at,
+                expires_at,
+            })));
+        }
+        return Err((StatusCode::CONFLICT, "MESSAGE_ID_CONFLICT".into()));
+    }
+    let tombstone: Option<(String, String, i64, i64)> = db.query_row(
+        "SELECT sender_agent_id, envelope_hash, accepted_at, expires_at
+         FROM mail_message_tombstones WHERE message_id = ?1",
+        params![input.message_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some((sender_id, existing_hash, accepted_at, expires_at)) = tombstone {
         if sender_id == input.sender_agent_id && existing_hash == signature_hash {
             return Ok((StatusCode::OK, Json(MailReceipt {
                 message_id: input.message_id,
@@ -942,6 +964,133 @@ async fn submit_mail(
     })))
 }
 
+fn ack_request_fields(message_id: &str) -> Vec<u8> {
+    let target = format!("/v1/mail/{message_id}/ack");
+    let body_hash = Sha256::digest(b"");
+    let mut fields = Vec::new();
+    push_field(&mut fields, b"POST");
+    push_field(&mut fields, target.as_bytes());
+    push_field(&mut fields, &body_hash);
+    fields
+}
+
+fn valid_path_message_id(message_id: &str) -> bool {
+    !message_id.is_empty()
+        && message_id.len() <= 128
+        && message_id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+        })
+}
+
+#[derive(Serialize)]
+struct MailAckReceipt {
+    message_id: String,
+    recipient_agent_id: String,
+    acked_at: i64,
+}
+
+async fn ack_mail(
+    State(state): State<AppState>,
+    Path(message_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<MailAckReceipt>, (StatusCode, String)> {
+    if !valid_path_message_id(&message_id) {
+        return Err((StatusCode::BAD_REQUEST, "message_id must use URL-unreserved ASCII characters and be 1..128 bytes".into()));
+    }
+    let agent_id = required_header(&headers, "x-acp-agent-id")?;
+    let timestamp = required_header(&headers, "x-acp-timestamp")?
+        .parse::<i64>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "x-acp-timestamp must be Unix seconds".into()))?;
+    let nonce = required_header(&headers, "x-acp-nonce")?;
+    let signature = required_header(&headers, "x-acp-signature")?;
+    if agent_id.trim().is_empty() || agent_id.len() > 256 {
+        return Err((StatusCode::BAD_REQUEST, "invalid x-acp-agent-id".into()));
+    }
+
+    let fields = ack_request_fields(&message_id);
+    let mut db = state.db.lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    verify_action(
+        &db, agent_id, timestamp, nonce, signature,
+        b"ACP-MAIL-HTTP-REQUEST\0v1", &fields,
+    )?;
+
+    let now = now_unix();
+    cleanup_mail(&mut db, now)?;
+    let live: Option<(String, Option<i64>)> = db.query_row(
+        "SELECT recipient_agent_id, acked_at FROM mail_messages WHERE message_id = ?1",
+        params![message_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some((recipient_id, existing_ack)) = live {
+        if recipient_id != agent_id {
+            return Err((StatusCode::NOT_FOUND, "message not found".into()));
+        }
+        let acked_at = match existing_ack {
+            Some(value) => value,
+            None => {
+                db.execute(
+                    "UPDATE mail_messages SET acked_at = ?2
+                     WHERE message_id = ?1 AND recipient_agent_id = ?3 AND acked_at IS NULL",
+                    params![message_id, now, agent_id],
+                ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                now
+            }
+        };
+        return Ok(Json(MailAckReceipt {
+            message_id, recipient_agent_id: agent_id.into(), acked_at,
+        }));
+    }
+
+    let tombstone: Option<(String, Option<i64>, String)> = db.query_row(
+        "SELECT recipient_agent_id, acked_at, reason
+         FROM mail_message_tombstones WHERE message_id = ?1",
+        params![message_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (recipient_id, acked_at, reason) =
+        tombstone.ok_or((StatusCode::NOT_FOUND, "message not found".into()))?;
+    if recipient_id != agent_id {
+        return Err((StatusCode::NOT_FOUND, "message not found".into()));
+    }
+    if reason != "ACKED" {
+        return Err((StatusCode::GONE, "MESSAGE_EXPIRED".into()));
+    }
+    let acked_at = acked_at.ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR, "ACK tombstone is missing acked_at".into(),
+    ))?;
+    Ok(Json(MailAckReceipt {
+        message_id, recipient_agent_id: agent_id.into(), acked_at,
+    }))
+}
+
+fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String)> {
+    let tx = db.transaction()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO mail_message_tombstones
+         (message_id, sender_agent_id, recipient_agent_id, envelope_hash,
+          accepted_at, expires_at, acked_at, retained_until, reason)
+         SELECT message_id, sender_agent_id, recipient_agent_id, envelope_hash,
+                accepted_at, expires_at, acked_at, ?2,
+                CASE WHEN acked_at IS NOT NULL THEN 'ACKED' ELSE 'EXPIRED' END
+         FROM mail_messages
+         WHERE acked_at IS NOT NULL OR expires_at <= ?1",
+        params![now, now + TOMBSTONE_RETENTION_SECONDS],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.execute(
+        "DELETE FROM mail_messages WHERE acked_at IS NOT NULL OR expires_at <= ?1",
+        params![now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.execute(
+        "DELETE FROM mail_message_tombstones WHERE retained_until <= ?1",
+        params![now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(())
+}
+
 pub fn schema_sql() -> &'static str {
     "CREATE TABLE IF NOT EXISTS mailboxes (
          agent_id TEXT PRIMARY KEY REFERENCES identities(agent_id),
@@ -1002,7 +1151,20 @@ pub fn schema_sql() -> &'static str {
          acked_at INTEGER
      );
      CREATE INDEX IF NOT EXISTS idx_mail_messages_inbox
-         ON mail_messages(recipient_agent_id, acked_at, expires_at, accepted_at);"
+         ON mail_messages(recipient_agent_id, acked_at, expires_at, accepted_at);
+     CREATE TABLE IF NOT EXISTS mail_message_tombstones (
+         message_id TEXT PRIMARY KEY,
+         sender_agent_id TEXT NOT NULL REFERENCES identities(agent_id),
+         recipient_agent_id TEXT NOT NULL REFERENCES mailboxes(agent_id),
+         envelope_hash TEXT NOT NULL,
+         accepted_at INTEGER NOT NULL,
+         expires_at INTEGER NOT NULL,
+         acked_at INTEGER,
+         retained_until INTEGER NOT NULL,
+         reason TEXT NOT NULL CHECK(reason IN ('ACKED','EXPIRED'))
+     );
+     CREATE INDEX IF NOT EXISTS idx_mail_tombstones_retention
+         ON mail_message_tombstones(retained_until);"
 }
 
 #[cfg(test)]
