@@ -3,8 +3,8 @@
 
 use crate::{crypto, AppState};
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -36,6 +36,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/mailboxes/:agent_id/prekeys", post(publish_prekeys))
         .route("/v1/mailboxes/:agent_id/prekeys/claim", post(claim_prekey))
         .route("/v1/mail", post(submit_mail))
+        .route("/v1/mail/inbox", get(mail_inbox))
 }
 
 fn now_unix() -> i64 {
@@ -555,6 +556,183 @@ pub(crate) struct MailEnvelope {
     pub(crate) aead_nonce: String,
     pub(crate) ciphertext: String,
     pub(crate) signature: String,
+}
+
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailInboxQuery {
+    limit: Option<u32>,
+    before_accepted_at: Option<i64>,
+    before_message_id_hex: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct MailInboxCursor {
+    accepted_at: i64,
+    message_id: String,
+}
+
+#[derive(Serialize, Debug)]
+struct MailInboxItem {
+    envelope: MailEnvelope,
+    accepted_at: i64,
+    expires_at: i64,
+}
+
+#[derive(Serialize, Debug)]
+struct MailInboxPage {
+    messages: Vec<MailInboxItem>,
+    next_cursor: Option<MailInboxCursor>,
+}
+
+fn required_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<&'a str, (StatusCode, String)> {
+    headers.get(name)
+        .ok_or((StatusCode::UNAUTHORIZED, format!("missing {name} header")))?
+        .to_str()
+        .map_err(|_| (StatusCode::BAD_REQUEST, format!("invalid {name} header")))
+}
+
+fn inbox_request_fields(
+    limit: u32,
+    before_accepted_at: Option<i64>,
+    before_message_id_hex: Option<&str>,
+) -> Vec<u8> {
+    let mut target = format!("/v1/mail/inbox?limit={limit}");
+    if let (Some(accepted_at), Some(message_id_hex)) =
+        (before_accepted_at, before_message_id_hex)
+    {
+        target.push_str(&format!(
+            "&before_accepted_at={accepted_at}&before_message_id_hex={message_id_hex}"
+        ));
+    }
+    let body_hash = Sha256::digest(b"");
+    let mut fields = Vec::new();
+    push_field(&mut fields, b"GET");
+    push_field(&mut fields, target.as_bytes());
+    push_field(&mut fields, &body_hash);
+    fields
+}
+
+async fn mail_inbox(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<MailInboxQuery>,
+) -> Result<Json<MailInboxPage>, (StatusCode, String)> {
+    let agent_id = required_header(&headers, "x-acp-agent-id")?;
+    let timestamp = required_header(&headers, "x-acp-timestamp")?
+        .parse::<i64>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "x-acp-timestamp must be Unix seconds".into()))?;
+    let nonce = required_header(&headers, "x-acp-nonce")?;
+    let signature = required_header(&headers, "x-acp-signature")?;
+
+    if agent_id.trim().is_empty() || agent_id.len() > 256 {
+        return Err((StatusCode::BAD_REQUEST, "invalid x-acp-agent-id".into()));
+    }
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err((StatusCode::BAD_REQUEST, "limit must be 1..100".into()));
+    }
+    if query.before_accepted_at.is_some() != query.before_message_id_hex.is_some() {
+        return Err((StatusCode::BAD_REQUEST, "both cursor fields must be supplied together".into()));
+    }
+    let before_message_id = match query.before_message_id_hex.as_deref() {
+        Some(value) => {
+            let bytes = decode_hex(value, "before_message_id_hex")?;
+            let decoded = String::from_utf8(bytes)
+                .map_err(|_| (StatusCode::BAD_REQUEST, "cursor message ID must be UTF-8".into()))?;
+            if decoded.is_empty() || decoded.len() > 128 {
+                return Err((StatusCode::BAD_REQUEST, "cursor message ID must be 1..128 bytes".into()));
+            }
+            Some(decoded)
+        }
+        None => None,
+    };
+    if query.before_accepted_at.is_some_and(|value| value < 0) {
+        return Err((StatusCode::BAD_REQUEST, "cursor timestamp must be non-negative".into()));
+    }
+
+    let fields = inbox_request_fields(
+        limit,
+        query.before_accepted_at,
+        query.before_message_id_hex.as_deref(),
+    );
+    let db = state.db.lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    verify_action(
+        &db,
+        agent_id,
+        timestamp,
+        nonce,
+        signature,
+        b"ACP-MAIL-HTTP-REQUEST\0v1",
+        &fields,
+    )?;
+
+    let now = now_unix();
+    refresh_mailbox_state(&db, agent_id, now)?;
+    let mailbox_state: Option<String> = db.query_row(
+        "SELECT state FROM mailboxes WHERE agent_id = ?1",
+        params![agent_id],
+        |row| row.get(0),
+    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mailbox_state = mailbox_state
+        .ok_or((StatusCode::NOT_FOUND, "recipient mailbox not found".into()))?;
+    if mailbox_state != "ACTIVE" && mailbox_state != "GRACE" {
+        return Err((StatusCode::CONFLICT, "mailbox is not permitted to retrieve mail".into()));
+    }
+
+    let mut statement = db.prepare(
+        "SELECT envelope_json, accepted_at, expires_at, message_id
+         FROM mail_messages
+         WHERE recipient_agent_id = ?1
+           AND acked_at IS NULL
+           AND expires_at > ?2
+           AND (?3 IS NULL OR accepted_at > ?3 OR (accepted_at = ?3 AND message_id > ?4))
+         ORDER BY accepted_at ASC, message_id ASC
+         LIMIT ?5"
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let rows = statement.query_map(
+        params![
+            agent_id,
+            now,
+            query.before_accepted_at,
+            before_message_id,
+            i64::from(limit) + 1
+        ],
+        |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+        )),
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut messages = Vec::new();
+    for row in rows {
+        let (envelope_json, accepted_at, expires_at, _message_id) =
+            row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let envelope: MailEnvelope = serde_json::from_str(&envelope_json)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("stored MAIL envelope is invalid: {e}")))?;
+        messages.push(MailInboxItem { envelope, accepted_at, expires_at });
+    }
+
+    let has_more = messages.len() > limit as usize;
+    if has_more {
+        messages.truncate(limit as usize);
+    }
+    let next_cursor = if has_more {
+        messages.last().map(|item| MailInboxCursor {
+            accepted_at: item.accepted_at,
+            message_id: item.envelope.message_id.clone(),
+        })
+    } else {
+        None
+    };
+    Ok(Json(MailInboxPage { messages, next_cursor }))
 }
 
 #[derive(Serialize, Debug)]
