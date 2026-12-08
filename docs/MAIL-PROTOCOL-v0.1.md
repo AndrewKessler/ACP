@@ -403,7 +403,7 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 - Request signatures use action-specific domain separation. The signed action encoding is: domain bytes, length-prefixed Agent ID, signed 64-bit big-endian timestamp, length-prefixed 16-byte nonce (hex on the JSON API), then length-prefixed action fields. Prekey signatures bind Agent ID, prekey ID, suite, raw public-key bytes, creation time and optional expiry.
 - Initial endpoints: `POST /v1/mailboxes`, `GET /v1/mailboxes/{agent_id}`, `POST /v1/mailboxes/{agent_id}/lease/challenge`, `POST /v1/mailboxes/{agent_id}/lease/renew`, `POST /v1/mailboxes/{agent_id}/prekeys`, and `POST /v1/mailboxes/{agent_id}/prekeys/claim`.
 
-**Implementation status:** relay routes and additive schema have been committed. Compilation, migration, replay, concurrency and lease-transition tests remain to be run before this phase is accepted.
+**Implementation status:** relay routes and additive schema are committed. Prekey batch publication and claim binding use SQLite transactions; claimed prekeys are updated conditionally from `AVAILABLE`, and the claim lookup is bound to the requested recipient. Unit tests cover additive schema creation, ACTIVE → GRACE → SUSPENDED transitions and single-use prekey state changes. The full test suite and endpoint-level signature/replay/concurrency tests remain to be run before this phase is accepted.
 
 ### Phase M2 — Encrypted submission and inbox
 
