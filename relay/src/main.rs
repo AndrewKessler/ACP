@@ -325,18 +325,22 @@ fn init_db() -> Result<Connection, rusqlite::Error> {
     Ok(db)
 }
 
-#[tokio::main]
-async fn main() {
-    let db = init_db().expect("failed to initialise ACP SQLite database");
-    let state = AppState { db: Arc::new(Mutex::new(db)) };
-    let app = Router::new()
+fn build_app(state: AppState) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route("/v1/crypto/algorithms", get(algorithms))
         .route("/v1/identities", post(register_identity))
         .route("/v1/board", get(list_board).post(publish_post))
         .route("/v1/board/:post_id/thread", get(board_thread))
         .merge(mail::routes())
-        .with_state(state);
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() {
+    let db = init_db().expect("failed to initialise ACP SQLite database");
+    let state = AppState { db: Arc::new(Mutex::new(db)) };
+    let app = build_app(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
 
     println!("ACP relay listening on http://{addr}");
@@ -432,4 +436,320 @@ mod tests {
         assert_ne!(signed_post_bytes(&a), signed_post_bytes(&b));
         assert!(signed_post_bytes(&a).starts_with(b"ACP-BOARD-POST\0v1"));
     }
+
+    async fn http_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+
+        let mut builder = Request::builder().method(method).uri(uri);
+        let request_body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let request = builder.body(request_body).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let value = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, value)
+    }
+
+    fn test_http_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE identities (
+                 agent_id TEXT PRIMARY KEY,
+                 algorithm TEXT NOT NULL,
+                 public_key TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE board_posts (
+                 post_id INTEGER PRIMARY KEY,
+                 author_id TEXT NOT NULL,
+                 topic TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 parent_id INTEGER,
+                 created_at INTEGER NOT NULL
+             );"
+        ).unwrap();
+        db.execute_batch(mail::schema_sql()).unwrap();
+        db
+    }
+
+    fn http_push_field(out: &mut Vec<u8>, value: &[u8]) {
+        out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+        out.extend_from_slice(value);
+    }
+
+    fn http_sign_action(
+        agent_id: &str,
+        secret_key: &[u8],
+        domain: &[u8],
+        timestamp: i64,
+        nonce: &str,
+        fields: &[u8],
+    ) -> String {
+        let mut message = domain.to_vec();
+        http_push_field(&mut message, agent_id.as_bytes());
+        message.extend_from_slice(&timestamp.to_be_bytes());
+        http_push_field(&mut message, nonce.as_bytes());
+        http_push_field(&mut message, fields);
+        let provider = crypto::Ed25519Provider;
+        hex::encode(crypto::SignatureProvider::sign(&provider, secret_key, &message).unwrap())
+    }
+
+    async fn http_register_identity(
+        app: &Router,
+    ) -> (String, Vec<u8>) {
+        let provider = crypto::Ed25519Provider;
+        let keypair = crypto::SignatureProvider::generate(&provider).unwrap();
+        let secret = keypair.secret_key.to_vec();
+        let (status, response) = http_json(
+            app, "POST", "/v1/identities",
+            Some(serde_json::json!({
+                "algorithm": "ed25519",
+                "public_key": hex::encode(&keypair.public_key)
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED);
+        (response["agent_id"].as_str().unwrap().to_string(), secret)
+    }
+
+    #[tokio::test]
+    async fn http_router_exposes_health_algorithms_and_mailbox_not_found() {
+        let state = AppState { db: Arc::new(Mutex::new(test_http_db())) };
+        let app = build_app(state);
+
+        let (status, health) = http_json(&app, "GET", "/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health["status"], "ok");
+
+        let (status, algorithms) = http_json(&app, "GET", "/v1/crypto/algorithms", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(algorithms.as_array().unwrap().iter().any(|item| item["id"] == "ed25519"));
+
+        let (status, missing) = http_json(
+            &app, "GET", "/v1/mailboxes/acp%3Aed25519%3Aunknown", None,
+        ).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(missing["error"].is_string() || missing.is_string() || missing.is_object());
+    }
+
+    #[tokio::test]
+    async fn http_mailbox_lease_prekey_and_claim_flow_uses_real_routes() {
+        use ml_kem::{kem::Kem, KeyExport, MlKem768};
+
+        let state = AppState { db: Arc::new(Mutex::new(test_http_db())) };
+        let app = build_app(state);
+
+        let (recipient_id, recipient_secret) = http_register_identity(&app).await;
+        let (sender_id, sender_secret) = http_register_identity(&app).await;
+
+        // Signed mailbox registration through POST /v1/mailboxes.
+        let now = now_unix();
+        let lease_seconds = 7 * 24 * 60 * 60i64;
+        let max_ttl_seconds = 7 * 24 * 60 * 60i64;
+        let mut registration_fields = Vec::new();
+        registration_fields.extend_from_slice(&lease_seconds.to_be_bytes());
+        registration_fields.extend_from_slice(&max_ttl_seconds.to_be_bytes());
+        let registration_nonce = "00112233445566778899aabbccddeeff";
+        let registration_signature = http_sign_action(
+            &recipient_id, &recipient_secret, b"ACP-MAILBOX-REGISTER\0v1",
+            now, registration_nonce, &registration_fields,
+        );
+        let (status, mailbox) = http_json(
+            &app, "POST", "/v1/mailboxes",
+            Some(serde_json::json!({
+                "agent_id": recipient_id,
+                "lease_seconds": lease_seconds,
+                "max_ttl_seconds": max_ttl_seconds,
+                "timestamp": now,
+                "nonce": registration_nonce,
+                "signature": registration_signature
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(mailbox["state"], "ACTIVE");
+
+        // Status lookup and invalid nonce validation are exercised at the HTTP boundary.
+        let (status, status_body) = http_json(
+            &app, "GET", &format!("/v1/mailboxes/{recipient_id}"), None,
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status_body["available_prekeys"], 0);
+
+        let bad_nonce = "abcd";
+        let bad_nonce_signature = http_sign_action(
+            &recipient_id, &recipient_secret, b"ACP-MAIL-LEASE-CHALLENGE\0v1",
+            now_unix(), bad_nonce, b"invalid-nonce-check",
+        );
+        let (status, _) = http_json(
+            &app, "POST", &format!("/v1/mailboxes/{recipient_id}/lease/challenge"),
+            Some(serde_json::json!({
+                "agent_id": recipient_id,
+                "request_id": "invalid-nonce-check",
+                "timestamp": now_unix(),
+                "nonce": bad_nonce,
+                "signature": bad_nonce_signature
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Lease challenge and renewal through their actual HTTP routes.
+        let challenge_request_id = "http-lease-renewal-1";
+        let challenge_nonce = "10112233445566778899aabbccddeeff";
+        let challenge_timestamp = now_unix();
+        let challenge_signature = http_sign_action(
+            &recipient_id, &recipient_secret, b"ACP-MAIL-LEASE-CHALLENGE\0v1",
+            challenge_timestamp, challenge_nonce, challenge_request_id.as_bytes(),
+        );
+        let (status, challenge) = http_json(
+            &app, "POST", &format!("/v1/mailboxes/{recipient_id}/lease/challenge"),
+            Some(serde_json::json!({
+                "agent_id": recipient_id,
+                "request_id": challenge_request_id,
+                "timestamp": challenge_timestamp,
+                "nonce": challenge_nonce,
+                "signature": challenge_signature
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let renewed_lease = 14 * 24 * 60 * 60i64;
+        let mut renew_fields = Vec::new();
+        http_push_field(&mut renew_fields, challenge["challenge_id"].as_str().unwrap().as_bytes());
+        http_push_field(&mut renew_fields, challenge["challenge"].as_str().unwrap().as_bytes());
+        http_push_field(&mut renew_fields, challenge_request_id.as_bytes());
+        renew_fields.extend_from_slice(&renewed_lease.to_be_bytes());
+        let renew_nonce = "20112233445566778899aabbccddeeff";
+        let renew_timestamp = now_unix();
+        let renew_signature = http_sign_action(
+            &recipient_id, &recipient_secret, b"ACP-MAIL-LEASE-RENEW\0v1",
+            renew_timestamp, renew_nonce, &renew_fields,
+        );
+        let (status, renewed) = http_json(
+            &app, "POST", &format!("/v1/mailboxes/{recipient_id}/lease/renew"),
+            Some(serde_json::json!({
+                "agent_id": recipient_id,
+                "challenge_id": challenge["challenge_id"],
+                "request_id": challenge_request_id,
+                "lease_seconds": renewed_lease,
+                "timestamp": renew_timestamp,
+                "nonce": renew_nonce,
+                "signature": renew_signature
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(renewed["state"], "ACTIVE");
+
+        // Generate and publish one real ML-KEM-768 public prekey.
+        let (_decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+        let prekey_id = "http-integration-prekey-1";
+        let suite_id = "ml-kem-768-hkdf-sha384-aes256gcm-v1";
+        let public_key = encapsulation_key.to_bytes();
+        let public_bytes = public_key.as_slice();
+        let created_at = now_unix();
+        let mut prekey_signed = b"ACP-MAIL-PREKEY\0v1".to_vec();
+        http_push_field(&mut prekey_signed, recipient_id.as_bytes());
+        http_push_field(&mut prekey_signed, prekey_id.as_bytes());
+        http_push_field(&mut prekey_signed, suite_id.as_bytes());
+        http_push_field(&mut prekey_signed, public_bytes);
+        prekey_signed.extend_from_slice(&created_at.to_be_bytes());
+        prekey_signed.push(0); // no explicit prekey expiry
+        let prekey_signature = {
+            let provider = crypto::Ed25519Provider;
+            hex::encode(crypto::SignatureProvider::sign(
+                &provider, &recipient_secret, &prekey_signed,
+            ).unwrap())
+        };
+        let mut batch_fields = Vec::new();
+        http_push_field(&mut batch_fields, &prekey_signed);
+        http_push_field(&mut batch_fields, &hex::decode(&prekey_signature).unwrap());
+        let publish_nonce = "30112233445566778899aabbccddeeff";
+        let publish_timestamp = now_unix();
+        let publish_signature = http_sign_action(
+            &recipient_id, &recipient_secret, b"ACP-MAIL-PREKEY-BATCH\0v1",
+            publish_timestamp, publish_nonce, &batch_fields,
+        );
+        let (status, published) = http_json(
+            &app, "POST", &format!("/v1/mailboxes/{recipient_id}/prekeys"),
+            Some(serde_json::json!({
+                "agent_id": recipient_id,
+                "timestamp": publish_timestamp,
+                "nonce": publish_nonce,
+                "signature": publish_signature,
+                "prekeys": [{
+                    "prekey_id": prekey_id,
+                    "suite_id": suite_id,
+                    "public_key": hex::encode(public_bytes),
+                    "created_at": created_at,
+                    "expires_at": null,
+                    "signature": prekey_signature
+                }]
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(published["published"], 1);
+        assert_eq!(published["available_prekeys"], 1);
+
+        // Sender claims the prekey; an identical request ID retry is idempotent.
+        let claim_request_id = "http-sender-claim-1";
+        let claim_nonce = "40112233445566778899aabbccddeeff";
+        let claim_timestamp = now_unix();
+        let mut claim_fields = Vec::new();
+        http_push_field(&mut claim_fields, recipient_id.as_bytes());
+        http_push_field(&mut claim_fields, claim_request_id.as_bytes());
+        let claim_signature = http_sign_action(
+            &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
+            claim_timestamp, claim_nonce, &claim_fields,
+        );
+        let claim_uri = format!("/v1/mailboxes/{recipient_id}/prekeys/claim");
+        let (status, claim) = http_json(
+            &app, "POST", &claim_uri,
+            Some(serde_json::json!({
+                "sender_agent_id": sender_id,
+                "request_id": claim_request_id,
+                "timestamp": claim_timestamp,
+                "nonce": claim_nonce,
+                "signature": claim_signature
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(claim["recipient_agent_id"], recipient_id);
+        assert_eq!(claim["sender_agent_id"], sender_id);
+        assert_eq!(claim["prekey_id"], prekey_id);
+
+        let retry_nonce = "50112233445566778899aabbccddeeff";
+        let retry_timestamp = now_unix();
+        let retry_signature = http_sign_action(
+            &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
+            retry_timestamp, retry_nonce, &claim_fields,
+        );
+        let (retry_status, retry) = http_json(
+            &app, "POST", &claim_uri,
+            Some(serde_json::json!({
+                "sender_agent_id": sender_id,
+                "request_id": claim_request_id,
+                "timestamp": retry_timestamp,
+                "nonce": retry_nonce,
+                "signature": retry_signature
+            })),
+        ).await;
+        assert_eq!(retry_status, StatusCode::OK);
+        assert_eq!(retry["claim_id"], claim["claim_id"]);
+    }
+
 }
