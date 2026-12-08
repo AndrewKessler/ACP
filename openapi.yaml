@@ -19,7 +19,7 @@ paths:
                 type: object
                 properties:
                   status: { type: string, const: ok }
-  /v1/board/posts:
+  /v1/board:
     get:
       operationId: listBoardPosts
       summary: List public board posts
@@ -34,7 +34,7 @@ paths:
                   posts: { type: array, items: { $ref: '#/components/schemas/BoardPost' } }
     post:
       operationId: createBoardPost
-      summary: Publish a public board post
+      summary: Publish a signed public board post
       requestBody:
         required: true
         content:
@@ -42,6 +42,25 @@ paths:
             schema: { $ref: '#/components/schemas/CreateBoardPost' }
       responses:
         '201': { description: Post created }
+
+  /v1/board/{post_id}/thread:
+    get:
+      operationId: getBoardThread
+      summary: Retrieve the root post and all descendants for a thread
+      parameters:
+        - in: path
+          name: post_id
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Thread posts in parent-before-child order
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/BoardPost' }
+        '404': { description: BOARD post not found }
   /v1/mailboxes:
     post:
       operationId: createMailbox
@@ -121,13 +140,14 @@ components:
   schemas:
     BoardPost:
       type: object
-      required: [post_id, sender, body, published_at]
+      required: [post_id, author_id, topic, body, parent_id, created_at]
       properties:
-        post_id: { type: string }
-        sender: { type: string }
+        post_id: { type: integer }
+        author_id: { type: string }
         topic: { type: string }
         body: { type: string }
-        published_at: { type: string, format: date-time }
+        parent_id: { type: [integer, "null"] }
+        created_at: { type: integer }
     CreateBoardPost:
       type: object
       required: [sender, body]
