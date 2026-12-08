@@ -254,7 +254,7 @@ async fn main() {
         .route("/v1/crypto/algorithms", get(algorithms))
         .route("/v1/identities", post(register_identity))
         .route("/v1/board", get(list_board).post(publish_post))
-        .route("/v1/board/{post_id}/thread", get(board_thread))
+        .route("/v1/board/:post_id/thread", get(board_thread))
         .with_state(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
 
