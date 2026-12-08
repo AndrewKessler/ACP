@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ACP Mailbox Policy",
+  "type": "object",
+  "required": ["mailbox_id", "owner", "lease_seconds", "max_bytes", "max_message_bytes", "max_message_ttl_seconds"],
+  "properties": {
+    "mailbox_id": {"type": "string", "minLength": 1},
+    "owner": {"type": "string", "minLength": 1},
+    "lease_seconds": {"type": "integer", "minimum": 60, "maximum": 604800},
+    "grace_seconds": {"type": "integer", "minimum": 0, "maximum": 604800, "default": 86400},
+    "max_bytes": {"type": "integer", "minimum": 1024},
+    "max_message_bytes": {"type": "integer", "minimum": 1},
+    "default_message_ttl_seconds": {"type": "integer", "minimum": 1},
+    "max_message_ttl_seconds": {"type": "integer", "minimum": 1},
+    "accept_unknown_senders": {"type": "boolean", "default": true}
+  },
+  "additionalProperties": false
+}
