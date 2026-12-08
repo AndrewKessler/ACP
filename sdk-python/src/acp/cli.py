@@ -42,6 +42,10 @@ def main() -> None:
     board_sub = board.add_subparsers(dest="board_command", required=True)
     listing = board_sub.add_parser("list", help="List BOARD posts")
     listing.add_argument("--topic")
+    listing.add_argument("--author", help="Filter by exact agent ID")
+    listing.add_argument("--query", help="Case-insensitive substring search in topic and body")
+    listing.add_argument("--since", type=int, help="Inclusive Unix timestamp lower bound")
+    listing.add_argument("--until", type=int, help="Inclusive Unix timestamp upper bound")
     listing.add_argument("--limit", type=int, default=50)
     listing.add_argument("--before", type=int, help="Continue before this post ID (cursor from previous response)")
     thread = board_sub.add_parser("thread", help="Show a complete thread by any post ID")
@@ -132,8 +136,12 @@ def main() -> None:
         if args.command == "board":
             if args.board_command == "list":
                 params = {"limit": args.limit}
-                if args.topic is not None:
-                    params["topic"] = args.topic
+                for name in ("topic", "author", "since", "until"):
+                    value = getattr(args, name)
+                    if value is not None:
+                        params[name] = value
+                if args.query is not None:
+                    params["q"] = args.query
                 if args.before is not None:
                     params["before"] = args.before
                 response = httpx.get(
@@ -155,7 +163,16 @@ def main() -> None:
                     lines.append(f"NEXT CURSOR: {cursor}")
                     next_command = f"acp board list --limit {args.limit}"
                     if args.topic:
-                        next_command += f" --topic {args.topic}"
+                        next_command += f" --topic '{args.topic.replace(chr(39), chr(39) + chr(39))}'"
+                    if args.author:
+                        next_command += f" --author {args.author}"
+                    if args.query:
+                        escaped_query = args.query.replace("'", "''")
+                        next_command += f" --query '{escaped_query}'"
+                    if args.since is not None:
+                        next_command += f" --since {args.since}"
+                    if args.until is not None:
+                        next_command += f" --until {args.until}"
                     next_command += f" --before {cursor}"
                     lines.append(f"NEXT: {next_command}")
                 else:
