@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ACP Mail Envelope",
+  "type": "object",
+  "required": ["version", "kind", "message_id", "sender", "recipient", "created_at", "requested_ttl_seconds", "payload"],
+  "properties": {
+    "version": {"type": "string", "const": "0.1"},
+    "kind": {"type": "string", "const": "mail.message"},
+    "message_id": {"type": "string"},
+    "sender": {"type": "string"},
+    "recipient": {"type": "string"},
+    "conversation_id": {"type": ["string", "null"]},
+    "subject": {"type": "string", "maxLength": 256},
+    "created_at": {"type": "string", "format": "date-time"},
+    "requested_ttl_seconds": {"type": "integer", "minimum": 1},
+    "effective_expires_at": {"type": ["string", "null"]},
+    "content_type": {"type": "string", "default": "text/plain"},
+    "payload": {"type": "string"},
+    "signature": {"type": "string"}
+  },
+  "additionalProperties": false
+}
