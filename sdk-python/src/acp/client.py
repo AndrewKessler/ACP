@@ -69,6 +69,11 @@ class ACPClient:
         response.raise_for_status()
         return response.json()
 
+    def mail_agent(self, identity_name: str, passphrase: str):
+        """Create a MAIL agent that shares this client's HTTP transport."""
+        from .mail import MailAgent
+        return MailAgent(self._http, identity_name, passphrase)
+
     async def close(self) -> None:
         await self._http.aclose()
 
