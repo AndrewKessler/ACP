@@ -356,7 +356,7 @@ The following is a proposed resource model, not yet a frozen OpenAPI contract:
 | GET | `/v1/mail/inbox?limit={n}&before_accepted_at={t}&before_message_id_hex={hex}` | Retrieve authenticated, unacknowledged, unexpired envelopes using keyset pagination | Implemented — M2B |
 | POST | `/v1/mail/{message_id}/ack` | Acknowledge durable recipient acceptance |
 
-The M2B inbox request uses the four authentication headers defined in Section 8.2. Its response is `{messages:[{envelope,accepted_at,expires_at}],next_cursor:{accepted_at,message_id}|null}`. A cursor is passed back as `before_accepted_at` plus UTF-8 message ID encoded as lowercase hex in `before_message_id_hex`. The endpoint returns HTTP 200 on success, 400 for malformed query/cursor data, 401 for missing/invalid authentication, 404 for an unknown mailbox, 409 for a mailbox state that cannot retrieve, and 422 for unknown query fields. All mailbox-owner operations and inbox operations require authenticated request signatures.
+The M2B inbox request uses the four authentication headers defined in Section 8.2. Its response is `{messages:[{envelope,accepted_at,expires_at}],next_cursor:{accepted_at,message_id}|null}`. A cursor is passed back as `before_accepted_at` plus UTF-8 message ID encoded as lowercase hex in `before_message_id_hex`. The endpoint returns HTTP 200 on success, 400 for malformed query/cursor data or unknown query fields, 401 for missing/invalid authentication, 404 for an unknown mailbox, and 409 for a mailbox state that cannot retrieve. All mailbox-owner operations and inbox operations require authenticated request signatures.
 
 ## 13. Threat model
 
