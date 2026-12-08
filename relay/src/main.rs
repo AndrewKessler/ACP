@@ -807,6 +807,8 @@ mod tests {
         assert_eq!(claim["recipient_agent_id"], recipient_id);
         assert_eq!(claim["sender_agent_id"], sender_id);
         assert_eq!(claim["prekey_id"], prekey_id);
+        assert_eq!(claim["prekey_created_at"], created_at);
+        assert!(claim["prekey_expires_at"].is_null());
 
         let retry_nonce = "50112233445566778899aabbccddeeff";
         let retry_timestamp = now_unix();
