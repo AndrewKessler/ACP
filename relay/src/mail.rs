@@ -1034,6 +1034,7 @@ async fn ack_mail(
                      WHERE message_id = ?1 AND recipient_agent_id = ?3 AND acked_at IS NULL",
                     params![message_id, now, agent_id],
                 ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                cleanup_mail(&mut db, now)?;
                 now
             }
         };
