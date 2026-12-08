@@ -652,6 +652,101 @@ mod tests {
         assert_eq!(result.0, StatusCode::UNAUTHORIZED);
     }
 
+    fn sign_test_action(
+        agent_id: &str,
+        secret_key: &[u8],
+        domain: &[u8],
+        timestamp: i64,
+        nonce: &str,
+        fields: &[u8],
+    ) -> String {
+        let message = signed_action_bytes(domain, agent_id, timestamp, nonce, fields);
+        let provider = crypto::Ed25519Provider;
+        hex::encode(crypto::SignatureProvider::sign(&provider, secret_key, &message).unwrap())
+    }
+
+    #[tokio::test]
+    async fn signed_lease_challenge_and_renewal_succeed_once() {
+        let db = test_mail_db();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+
+        let register = signed_register_input(
+            &agent_id, &secret_key, "11112222333344445555666677778888", now_unix(),
+        );
+        register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+
+        let request_id = "lease-renewal-test";
+        let challenge_nonce = "21112222333344445555666677778888";
+        let challenge_timestamp = now_unix();
+        let challenge_signature = sign_test_action(
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-CHALLENGE\\0v1",
+            challenge_timestamp, challenge_nonce, request_id.as_bytes(),
+        );
+        let challenge_result = lease_challenge(
+            State(state.clone()),
+            Path(agent_id.clone()),
+            Json(LeaseChallengeRequest {
+                agent_id: agent_id.clone(),
+                request_id: request_id.into(),
+                timestamp: challenge_timestamp,
+                nonce: challenge_nonce.into(),
+                signature: challenge_signature,
+            }),
+        ).await.unwrap();
+        assert_eq!(challenge_result.0, StatusCode::CREATED);
+        let challenge = challenge_result.1;
+
+        let lease_seconds = 14 * 24 * 60 * 60;
+        let mut fields = Vec::new();
+        push_field(&mut fields, challenge.challenge_id.as_bytes());
+        push_field(&mut fields, challenge.challenge.as_bytes());
+        push_field(&mut fields, request_id.as_bytes());
+        fields.extend_from_slice(&lease_seconds.to_be_bytes());
+        let renew_nonce = "31112222333344445555666677778888";
+        let renew_timestamp = now_unix();
+        let renew_signature = sign_test_action(
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-RENEW\\0v1",
+            renew_timestamp, renew_nonce, &fields,
+        );
+        let renewed = renew_lease(
+            State(state.clone()),
+            Path(agent_id.clone()),
+            Json(RenewLeaseRequest {
+                agent_id: agent_id.clone(),
+                challenge_id: challenge.challenge_id.clone(),
+                request_id: request_id.into(),
+                lease_seconds: Some(lease_seconds),
+                timestamp: renew_timestamp,
+                nonce: renew_nonce.into(),
+                signature: renew_signature,
+            }),
+        ).await.unwrap();
+        assert_eq!(renewed.0.state, "ACTIVE");
+        assert!(renewed.0.lease_expires_at >= now_unix() + lease_seconds - 1);
+
+        let replay_nonce = "41112222333344445555666677778888";
+        let replay_timestamp = now_unix();
+        let replay_signature = sign_test_action(
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-RENEW\\0v1",
+            replay_timestamp, replay_nonce, &fields,
+        );
+        let replay = renew_lease(
+            State(state),
+            Path(agent_id.clone()),
+            Json(RenewLeaseRequest {
+                agent_id,
+                challenge_id: challenge.challenge_id,
+                request_id: request_id.into(),
+                lease_seconds: Some(lease_seconds),
+                timestamp: replay_timestamp,
+                nonce: replay_nonce.into(),
+                signature: replay_signature,
+            }),
+        ).await.unwrap_err();
+        assert_eq!(replay.0, StatusCode::UNAUTHORIZED);
+    }
+
     #[test]
     fn action_signing_encoding_is_domain_separated() {
         let a = signed_action_bytes(b"ACP-MAIL-TEST\0v1", "agent", 1, "00", b"payload");
