@@ -747,6 +747,142 @@ mod tests {
         assert_eq!(replay.0, StatusCode::UNAUTHORIZED);
     }
 
+    #[tokio::test]
+    async fn signed_prekey_publication_and_claim_are_idempotent_and_burn_on_expiry() {
+        use ml_kem::{kem::Kem, KeyExport, MlKem768};
+
+        let db = test_mail_db();
+        let (recipient_id, recipient_secret) = test_registered_identity(&db);
+        let (sender_id, sender_secret) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+
+        let register = signed_register_input(
+            &recipient_id, &recipient_secret,
+            "51112222333344445555666677778888", now_unix(),
+        );
+        let (register_status, _) =
+            register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+        assert_eq!(register_status, StatusCode::CREATED);
+
+        let (_decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+        let mut prekey = PrekeyInput {
+            prekey_id: "prekey-publication-test-1".into(),
+            suite_id: "ml-kem-768-hkdf-sha384-aes256gcm-v1".into(),
+            public_key: hex::encode(encapsulation_key.to_bytes().as_slice()),
+            created_at: now_unix(),
+            expires_at: None,
+            signature: String::new(),
+        };
+        let prekey_bytes = prekey_signed_bytes(&recipient_id, &prekey).unwrap();
+        prekey.signature = hex::encode(
+            crypto::SignatureProvider::sign(
+                &crypto::Ed25519Provider, &recipient_secret, &prekey_bytes,
+            ).unwrap(),
+        );
+
+        let mut batch_bytes = Vec::new();
+        push_field(&mut batch_bytes, &prekey_bytes);
+        push_field(&mut batch_bytes, &hex::decode(&prekey.signature).unwrap());
+        let publish_nonce = "61112222333344445555666677778888";
+        let publish_timestamp = now_unix();
+        let publish_signature = sign_test_action(
+            &recipient_id, &recipient_secret, b"ACP-MAIL-PREKEY-BATCH\0v1",
+            publish_timestamp, publish_nonce, &batch_bytes,
+        );
+        let (publish_status, publish_response) = publish_prekeys(
+            State(state.clone()),
+            Path(recipient_id.clone()),
+            Json(PublishPrekeysRequest {
+                agent_id: recipient_id.clone(),
+                timestamp: publish_timestamp,
+                nonce: publish_nonce.into(),
+                signature: publish_signature,
+                prekeys: vec![prekey.clone()],
+            }),
+        ).await.unwrap();
+        assert_eq!(publish_status, StatusCode::CREATED);
+        assert_eq!(publish_response.0["published"], 1);
+        assert_eq!(publish_response.0["available_prekeys"], 1);
+
+        let claim_request_id = "sender-claim-request-1";
+        let claim_nonce = "71112222333344445555666677778888";
+        let claim_timestamp = now_unix();
+        let claim_signature = sign_test_action(
+            &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
+            claim_timestamp, claim_nonce, recipient_id.as_bytes(),
+        );
+        let (claim_status, claim_response) = claim_prekey(
+            State(state.clone()),
+            Path(recipient_id.clone()),
+            Json(ClaimPrekeyRequest {
+                sender_agent_id: sender_id.clone(),
+                request_id: claim_request_id.into(),
+                timestamp: claim_timestamp,
+                nonce: claim_nonce.into(),
+                signature: claim_signature,
+            }),
+        ).await.unwrap();
+        assert_eq!(claim_status, StatusCode::CREATED);
+        assert_eq!(claim_response.0.prekey_id, prekey.prekey_id);
+        let original_claim_id = claim_response.0.claim_id.clone();
+
+        // A retry uses a fresh request-auth nonce but the same claim request ID.
+        let retry_nonce = "81112222333344445555666677778888";
+        let retry_timestamp = now_unix();
+        let retry_signature = sign_test_action(
+            &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
+            retry_timestamp, retry_nonce, recipient_id.as_bytes(),
+        );
+        let (retry_status, retry_response) = claim_prekey(
+            State(state.clone()),
+            Path(recipient_id.clone()),
+            Json(ClaimPrekeyRequest {
+                sender_agent_id: sender_id.clone(),
+                request_id: claim_request_id.into(),
+                timestamp: retry_timestamp,
+                nonce: retry_nonce.into(),
+                signature: retry_signature,
+            }),
+        ).await.unwrap();
+        assert_eq!(retry_status, StatusCode::OK);
+        assert_eq!(retry_response.0.claim_id, original_claim_id);
+
+        // Expired claims permanently burn their one-time prekey.
+        {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "UPDATE mail_claims SET expires_at = ?1 WHERE claim_id = ?2",
+                params![now_unix() - 1, original_claim_id],
+            ).unwrap();
+        }
+        let next_nonce = "91112222333344445555666677778888";
+        let next_timestamp = now_unix();
+        let next_signature = sign_test_action(
+            &sender_id, &sender_secret, b"ACP-MAIL-PREKEY-CLAIM\0v1",
+            next_timestamp, next_nonce, recipient_id.as_bytes(),
+        );
+        let no_prekey = claim_prekey(
+            State(state.clone()),
+            Path(recipient_id.clone()),
+            Json(ClaimPrekeyRequest {
+                sender_agent_id: sender_id,
+                request_id: "sender-claim-request-2".into(),
+                timestamp: next_timestamp,
+                nonce: next_nonce.into(),
+                signature: next_signature,
+            }),
+        ).await.unwrap_err();
+        assert_eq!(no_prekey.0, StatusCode::CONFLICT);
+        assert!(no_prekey.1.contains("NO_PREKEY_AVAILABLE"));
+        let db = state.db.lock().unwrap();
+        let prekey_state: String = db.query_row(
+            "SELECT state FROM mail_prekeys WHERE prekey_id = ?1",
+            params![prekey.prekey_id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(prekey_state, "EXPIRED");
+    }
+
     #[test]
     fn action_signing_encoding_is_domain_separated() {
         let a = signed_action_bytes(b"ACP-MAIL-TEST\0v1", "agent", 1, "00", b"payload");
