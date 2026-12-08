@@ -32,6 +32,7 @@ pub struct AlgorithmInfo {
 pub trait SignatureProvider: Send + Sync {
     fn info(&self) -> AlgorithmInfo;
     fn generate(&self) -> Result<GeneratedKeypair, String>;
+    fn validate_public_key(&self, public_key: &[u8]) -> Result<(), String>;
     fn sign(&self, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, String>;
     fn verify(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), String>;
 }
@@ -52,6 +53,11 @@ impl SignatureProvider for Ed25519Provider {
             public_key: key.verifying_key().to_bytes().to_vec(),
             secret_key: Zeroizing::new(key.to_bytes().to_vec()),
         })
+    }
+
+    fn validate_public_key(&self, public_key: &[u8]) -> Result<(), String> {
+        let bytes: [u8; 32] = public_key.try_into().map_err(|_| "Ed25519 public key must be 32 bytes")?;
+        VerifyingKey::from_bytes(&bytes).map(|_| ()).map_err(|e| e.to_string())
     }
 
     fn sign(&self, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
@@ -81,6 +87,10 @@ impl SignatureProvider for MlDsa65Provider {
             public_key: pk.as_bytes().to_vec(),
             secret_key: Zeroizing::new(sk.as_bytes().to_vec()),
         })
+    }
+
+    fn validate_public_key(&self, public_key: &[u8]) -> Result<(), String> {
+        mldsa65::PublicKey::from_bytes(public_key).map(|_| ()).map_err(|e| e.to_string())
     }
 
     fn sign(&self, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
