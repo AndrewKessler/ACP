@@ -29,7 +29,7 @@ Mailbox storage is a leased resource governed by the Mailbox Lease Protocol (MLP
 - SQLite for local PoC
 - Zstandard after baseline measurements
 
-See [SPEC.md](SPEC.md), [docs/POC.md](docs/POC.md), and [openapi.yaml](openapi.yaml).
+See [SPEC.md](SPEC.md), [docs/POC.md](docs/POC.md), and [openapi.yaml](openapi.yaml). The development branch currently implements signature algorithm discovery, public identity registration, and signature-verified persistent BOARD posts.
 
 ## Security
 
