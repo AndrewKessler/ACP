@@ -12,7 +12,6 @@ use ml_kem::{EncapsulationKey768, TryKeyInit};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_LEASE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -350,7 +349,7 @@ async fn publish_prekeys(
     if input.agent_id != agent_id || input.prekeys.is_empty() || input.prekeys.len() > MAX_PREKEY_BATCH {
         return Err((StatusCode::BAD_REQUEST, "agent_id mismatch or prekey batch must contain 1..100 entries".into()));
     }
-    let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    let mut db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
     let mut batch_bytes = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in &input.prekeys {
@@ -386,7 +385,6 @@ async fn publish_prekeys(
     }
     verify_action(&db, &agent_id, input.timestamp, &input.nonce, &input.signature,
         b"ACP-MAIL-PREKEY-BATCH\0v1", &batch_bytes)?;
-    let now = now_unix();
     let state_now: String = db.query_row(
         "SELECT state FROM mailboxes WHERE agent_id = ?1", params![agent_id], |row| row.get(0),
     ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -394,8 +392,9 @@ async fn publish_prekeys(
     if state_now != "ACTIVE" {
         return Err((StatusCode::CONFLICT, "mailbox must have an ACTIVE lease to publish prekeys".into()));
     }
+    let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     for item in &input.prekeys {
-        db.execute(
+        tx.execute(
             "INSERT INTO mail_prekeys (prekey_id, agent_id, suite_id, public_key, created_at, expires_at, signature, state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'AVAILABLE')",
             params![item.prekey_id, agent_id, item.suite_id, item.public_key.to_lowercase(),
@@ -406,13 +405,15 @@ async fn publish_prekeys(
             } else { (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
         })?;
     }
+    let available_prekeys: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM mail_prekeys WHERE agent_id = ?1 AND state = 'AVAILABLE'",
+        params![agent_id], |row| row.get(0)
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({
         "agent_id": agent_id,
         "published": input.prekeys.len(),
-        "available_prekeys": db.query_row(
-            "SELECT COUNT(*) FROM mail_prekeys WHERE agent_id = ?1 AND state = 'AVAILABLE'",
-            params![agent_id], |row| row.get::<_, i64>(0)
-        ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        "available_prekeys": available_prekeys
     }))))
 }
 
@@ -502,18 +503,21 @@ async fn claim_prekey(
     OsRng.fill_bytes(&mut random);
     let claim_id = hex::encode(random);
     let expires_at = now + CLAIM_SECONDS;
-    db.execute(
+    let mut db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
+    let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let changed = tx.execute(
         "UPDATE mail_prekeys SET state = 'CLAIMED' WHERE prekey_id = ?1 AND state = 'AVAILABLE'",
         params![prekey_id],
     ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if db.changes() != 1 {
+    if changed != 1 {
         return Err((StatusCode::CONFLICT, "prekey was claimed concurrently; retry with a new request ID".into()));
     }
-    db.execute(
+    tx.execute(
         "INSERT INTO mail_claims (claim_id, prekey_id, sender_agent_id, request_id, claimed_at, expires_at, message_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
         params![claim_id, prekey_id, input.sender_agent_id, input.request_id, now, expires_at],
     ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok((StatusCode::CREATED, Json(PrekeyClaimResponse {
         claim_id, request_id: input.request_id, sender_agent_id: input.sender_agent_id,
