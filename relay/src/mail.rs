@@ -919,7 +919,7 @@ mod tests {
 
         let register = signed_register_input(
             &recipient_id, &recipient_secret,
-            "a11122223333444455666677778888", now_unix(),
+            "00112233445566778899aabbccddeeff", now_unix(),
         );
         let _ = register_mailbox(State(state.clone()), Json(register)).await.unwrap();
 
@@ -941,7 +941,7 @@ mod tests {
         let mut batch_bytes = Vec::new();
         push_field(&mut batch_bytes, &prekey_bytes);
         push_field(&mut batch_bytes, &hex::decode(&prekey.signature).unwrap());
-        let publish_nonce = "b11122223333444455666677778888";
+        let publish_nonce = "102132435465768798a9babbdcddedef";
         let publish_timestamp = now_unix();
         let publish_signature = sign_test_action(
             &recipient_id, &recipient_secret, b"ACP-MAIL-PREKEY-BATCH\0v1",
@@ -963,14 +963,14 @@ mod tests {
             sender_agent_id: sender_a_id.clone(),
             request_id: "concurrent-sender-a".into(),
             timestamp: now_unix(),
-            nonce: "c11122223333444455666677778888".into(),
+            nonce: "11112222333344445555666677778888".into(),
             signature: String::new(),
         };
         let request_b = ClaimPrekeyRequest {
             sender_agent_id: sender_b_id.clone(),
             request_id: "concurrent-sender-b".into(),
             timestamp: now_unix(),
-            nonce: "d11122223333444455666677778888".into(),
+            nonce: "21112222333344445555666677778888".into(),
             signature: String::new(),
         };
         let mut request_a = request_a;
