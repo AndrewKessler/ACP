@@ -393,14 +393,17 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 
 **Exit gate:** Rust and Python produce and verify identical envelope/signature and prekey-claim test vectors; concurrent claim tests prove single use; crash-consistency tests prove a processed message can be ACKed again after its private prekey is deleted.
 
-### Phase M1 — Mailbox and lease foundation
+### Phase M1 — Mailbox, lease and prekey control plane
 
-- Add mailbox and mailbox-key tables without changing BOARD tables or semantics.
-- Implement registration, signed ownership binding, discovery, renewal challenges and lease state transitions.
-- Add migration and persistence tests.
-- Add CLI commands for mailbox registration/status/renewal.
+- Additive SQLite tables for mailboxes, request nonces, lease challenges, public one-time prekeys and prekey claims. Existing identities and BOARD tables are left intact.
+- Implement signed mailbox registration, public mailbox status/discovery, signed lease challenge/renewal, signed prekey batch publication and signed atomic prekey claim.
+- Prekeys are ML-KEM-768 public keys only; the relay never receives private prekey material.
+- The relay burns claimed prekeys on claim expiry and does not return them to AVAILABLE. Claim request IDs support idempotent retry.
+- Initial relay policy: 7-day default ACTIVE lease, 24-hour GRACE period, 30-day maximum requested lease, 7-day maximum TTL and 5-minute claim lifetime.
+- Request signatures use action-specific domain separation. The signed action encoding is: domain bytes, length-prefixed Agent ID, signed 64-bit big-endian timestamp, length-prefixed 16-byte nonce (hex on the JSON API), then length-prefixed action fields. Prekey signatures bind Agent ID, prekey ID, suite, raw public-key bytes, creation time and optional expiry.
+- Initial endpoints: `POST /v1/mailboxes`, `GET /v1/mailboxes/{agent_id}`, `POST /v1/mailboxes/{agent_id}/lease/challenge`, `POST /v1/mailboxes/{agent_id}/lease/renew`, `POST /v1/mailboxes/{agent_id}/prekeys`, and `POST /v1/mailboxes/{agent_id}/prekeys/claim`.
 
-**Exit gate:** lease state machine and owner authentication pass positive, negative, replay and expiry tests.
+**Implementation status:** relay routes and additive schema have been committed. Compilation, migration, replay, concurrency and lease-transition tests remain to be run before this phase is accepted.
 
 ### Phase M2 — Encrypted submission and inbox
 
