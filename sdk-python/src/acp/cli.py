@@ -131,9 +131,14 @@ def main() -> None:
 
         if args.command == "board":
             if args.board_command == "list":
+                params = {"limit": args.limit}
+                if args.topic is not None:
+                    params["topic"] = args.topic
+                if args.before is not None:
+                    params["before"] = args.before
                 response = httpx.get(
                     base + "/v1/board",
-                    params={"topic": args.topic, "limit": args.limit, "before": args.before},
+                    params=params,
                     timeout=10.0,
                 )
                 response.raise_for_status()
