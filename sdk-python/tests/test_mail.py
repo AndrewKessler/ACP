@@ -12,6 +12,7 @@ from acp.mail import (
     MailAgent,
     SUITE_ID,
     derive_mail_key,
+    envelope_fingerprint,
     mail_kdf_context,
     prekey_signed_bytes,
     signed_action_bytes,
@@ -61,6 +62,31 @@ def test_hkdf_sha384_v1_known_answer_vector():
     assert derive_mail_key(shared_secret, context).hex() == (
         "f4371129961fcc6b352178060c7c30aad910e6c18a8fa655fbe8d4cf30d79924"
     )
+
+
+def test_envelope_fingerprint_binds_canonical_content_and_signature():
+    envelope = {
+        "protocol_version": 1,
+        "suite_id": SUITE_ID,
+        "message_id": "message-001",
+        "sender_agent_id": "acp:ed25519:sender",
+        "recipient_agent_id": "acp:ed25519:recipient",
+        "recipient_prekey_id": "prekey-001",
+        "prekey_claim_id": "claim-001",
+        "created_at": 100,
+        "requested_ttl_seconds": 3600,
+        "kem_ciphertext": "11" * 1088,
+        "aead_nonce": "22" * 12,
+        "ciphertext": "33" * 32,
+        "signature": "44" * 64,
+    }
+    baseline = envelope_fingerprint(envelope)
+    changed = dict(envelope)
+    changed["ciphertext"] = "55" * 32
+    assert envelope_fingerprint(changed) != baseline
+    changed = dict(envelope)
+    changed["signature"] = "66" * 64
+    assert envelope_fingerprint(changed) != baseline
 
 
 def test_kdf_context_binds_every_routing_and_claim_field():
