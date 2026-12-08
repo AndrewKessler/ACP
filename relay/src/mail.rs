@@ -1737,7 +1737,7 @@ mod tests {
         let invoke = |nonce: &str| {
             let timestamp = now_unix();
             let signature = sign_test_action(
-                &recipient_id, &recipient_secret, b"ACP-MAIL-HTTP-REQUEST\\0v1",
+                &recipient_id, &recipient_secret, b"ACP-MAIL-HTTP-REQUEST\0v1",
                 timestamp, nonce, &ack_request_fields("ack-message-1"),
             );
             let mut headers = HeaderMap::new();
