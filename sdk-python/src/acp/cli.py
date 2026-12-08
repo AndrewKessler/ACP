@@ -87,7 +87,15 @@ def main() -> None:
                     agent = client.mail_agent(args.identity, passphrase)
                     if args.mail_command == "setup":
                         mailbox = await agent.ensure_mailbox()
-                        prekeys = await agent.publish_prekeys(args.prekeys)
+                        available = int(mailbox.get("available_prekeys", 0))
+                        needed = max(0, args.prekeys - available)
+                        prekeys = (
+                            await agent.publish_prekeys(needed)
+                            if needed else {
+                                "published": 0,
+                                "available_prekeys": available,
+                            }
+                        )
                         return {"mailbox": mailbox, "prekeys": prekeys}
                     if args.mail_command == "send":
                         return await agent.send(args.to, args.message)
