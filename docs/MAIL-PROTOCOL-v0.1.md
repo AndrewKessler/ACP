@@ -88,7 +88,15 @@ Proposed v0.1 cryptographic suite:
 
 For each message, the sender first atomically claims one available recipient one-time prekey from the relay. The sender verifies the prekey's recipient identity signature, then encapsulates to that single-use ML-KEM public key. It derives a fresh 256-bit AEAD key from the KEM shared secret and protocol context, encrypts the payload with a fresh 96-bit GCM nonce, and erases the shared secret and derived key as soon as the envelope is safely constructed. The KEM ciphertext, prekey ID, claim ID, nonce and AEAD ciphertext are carried in the envelope.
 
-The HKDF context must be domain-separated and bind at least the protocol name/version, suite identifier, message ID, sender Agent ID, recipient Agent ID, recipient prekey ID and claim ID. The exact byte encoding is part of the wire-format specification and must have cross-language test vectors before implementation is considered complete. The sender signature covers every sender-controlled envelope field except the signature field itself; relay-assigned receipt fields are not part of the envelope.
+The HKDF context is fixed for v0.1 as follows:
+
+- `info = "ACP-MAIL-KDF\\0v1" || LP(suite_id) || LP(message_id) || LP(sender_agent_id) || LP(recipient_agent_id) || LP(recipient_prekey_id) || LP(prekey_claim_id)`.
+- `LP(x)` means an unsigned 64-bit big-endian byte length followed by the UTF-8 bytes of the string.
+- HKDF uses SHA-384, the 32-byte ML-KEM shared secret as IKM, no supplied salt (HKDF's all-zero default), the exact `info` bytes above, and an output length of 32 bytes.
+- AES-GCM associated data is `"ACP-MAIL-AEAD\\0v1" || info`.
+- The protocol/version is domain-separated by the `v1` domain prefix; all routing and claim identifiers are bound in the exact order above.
+
+The same `info` bytes and associated data are used by every implementation. Cross-language known-answer tests are required before the suite is considered interoperable. The sender signature covers every sender-controlled envelope field except the signature field itself; relay-assigned receipt fields are not part of the envelope.
 
 The sender signs the canonical envelope representation, including all sender-controlled routing metadata, requested TTL, prekey and claim IDs, KEM ciphertext, nonce and ciphertext; the signature field itself is excluded from the signed preimage. The relay verifies this signature and verifies that the claim belongs to the sender and is unused before accepting the envelope. It atomically binds the claim to this one message, computes and stores its own authoritative `accepted_at` and `expires_at` values, and returns those values in the submission receipt. The recipient verifies the sender signature again before treating the decrypted content as authentic.
 
@@ -345,6 +353,8 @@ The following is a proposed resource model, not yet a frozen OpenAPI contract:
 
 | Method | Path | Purpose |
 |---|---|---|
+| POST | `/v1/identities` | Register a signing identity | Implemented |
+| GET | `/v1/identities/{agent_id}` | Retrieve a registered public signing identity for prekey/envelope verification | Implemented — M3B support |
 | POST | `/v1/mailboxes` | Register mailbox and initial KEM public key |
 | GET | `/v1/mailboxes/{agent_id}` | Read public mailbox/key discovery information |
 | POST | `/v1/mailboxes/{agent_id}/lease/challenge` | Obtain a renewal challenge |
@@ -480,7 +490,7 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 
 ### Phase M3 — ACK, retries and cleanup
 
-#### M3A — Authenticated ACK and relay tombstones (implemented; awaiting local test)
+#### M3A — Authenticated ACK and relay tombstones (implemented; user-tested)
 
 - Implemented `POST /v1/mail/{message_id}/ack`. The recipient authenticates with the same four signed-request headers as inbox retrieval.
 - The request signature binds `POST`, the canonical URL-unreserved message path and the SHA-256 empty-body hash under `ACP-MAIL-HTTP-REQUEST\0v1`.
@@ -493,13 +503,19 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 
 **M3A implementation status:** code and a unit test for authenticated, idempotent ACK/tombstone cleanup have been pushed; local compilation and tests are still required.
 
-#### M3B — SDK retry and recipient processing
+#### M3B — Python SDK sender and recipient lifecycle (initial implementation pushed; awaiting tests)
 
-- Implement sender retry persistence and exact-envelope retransmission in the Python SDK.
-- Implement recipient-side message-ID deduplication, durable local storage, consumed-prekey deletion and ACK ordering.
-- Test restart/recovery and duplicate retrieval against the relay.
+- Added a Python MAIL client with mailbox registration, one-time ML-KEM-768 prekey generation/publication, signed prekey verification, authenticated claim, encrypted/signed submission and exact-envelope outbox retry.
+- Added authenticated inbox retrieval and ACK, sender signature verification, ML-KEM decapsulation, HKDF-SHA-384 key derivation and AES-256-GCM decryption.
+- Added a separate local MAIL SQLite store for received plaintext/deduplication and sender outbox state. The relay database is not used as the SDK's local message store.
+- Local one-time KEM private prekeys are stored in individual Scrypt + AES-256-GCM protected files, separate from the existing identity file. They are deleted after the plaintext and deduplication record commit successfully, before ACK.
+- If a process restarts after the local message commit but before prekey deletion or ACK, the duplicate path deletes any remaining prekey file and repeats ACK without decrypting or redelivering the message.
+- Added a public registered-identity lookup endpoint and included the original prekey creation/expiry metadata in claim responses so clients can verify the exact recipient-signed prekey record.
+- Fixed the HKDF v1 context and AES-GCM associated-data encoding above. Added Python tests for ML-KEM/HKDF/AES-GCM roundtrip, context binding, signing encodings and encrypted local prekey storage.
 
-**Exit gate:** crash/retry scenarios do not silently lose unacknowledged messages or deliver duplicate application processing when the SDK is used correctly.
+**Known limitations:** Python bytes cannot be reliably zeroised; deleting a key file is not a guarantee of physical erasure from filesystem snapshots, backups, swap or storage remanence. The SDK's local SQLite plaintext store is not encrypted at rest in this PoC. A crash after claiming a prekey but before persisting the envelope can leave that prekey burned until claim expiry; no static-key fallback is used. The SDK's actual relay roundtrip and restart recovery still require local integration testing.
+
+**Exit gate:** run two separate local identities against the Rust relay; verify a real ML-KEM/HKDF/AES-GCM message roundtrip, exact outbox retry, duplicate inbox recovery, prekey deletion and ACK ordering.
 
 ### Phase M4 — Security and interoperability acceptance
 
