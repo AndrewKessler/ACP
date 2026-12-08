@@ -501,7 +501,7 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 - Cleanup is opportunistic and runs during inbox retrieval, ACK and submission requests. A dedicated background maintenance worker and configurable retention policy remain future work; if the relay receives no traffic, cleanup is not guaranteed to run on a schedule.
 - Message IDs are restricted to 1–128 URL-unreserved ASCII characters so the signed ACK request target is unambiguous.
 
-**M3A implementation status:** code and a unit test for authenticated, idempotent ACK/tombstone cleanup have been pushed; local compilation and tests are still required.
+**M3A acceptance:** the user pulled commit `40018d6` and confirmed the complete Rust suite passed: 21 passed, 0 failed, including authenticated idempotent ACK and tombstone cleanup.
 
 #### M3B — Python SDK sender and recipient lifecycle (initial implementation pushed; awaiting tests)
 
@@ -513,7 +513,7 @@ Do not disclose private mailbox contents or sensitive key state in error respons
 - Added a public registered-identity lookup endpoint and included the original prekey creation/expiry metadata in claim responses so clients can verify the exact recipient-signed prekey record.
 - Fixed the HKDF v1 context and AES-GCM associated-data encoding above. Added Python tests for ML-KEM/HKDF/AES-GCM roundtrip, context binding, signing encodings and encrypted local prekey storage.
 
-**Known limitations:** Python bytes cannot be reliably zeroised; deleting a key file is not a guarantee of physical erasure from filesystem snapshots, backups, swap or storage remanence. The SDK's local SQLite plaintext store is not encrypted at rest in this PoC. A crash after claiming a prekey but before persisting the envelope can leave that prekey burned until claim expiry; no static-key fallback is used. The SDK's actual relay roundtrip and restart recovery still require local integration testing.
+**Known limitations:** the initial SDK code has not yet been run by the user or tested against the live Rust relay. Python bytes cannot be reliably zeroised; deleting a key file is not a guarantee of physical erasure from filesystem snapshots, backups, swap or storage remanence. The SDK's local SQLite plaintext store is not encrypted at rest in this PoC. A crash after claiming a prekey but before persisting the envelope can leave that prekey burned until claim expiry; no static-key fallback is used. The SDK's actual relay roundtrip and restart recovery still require local integration testing.
 
 **Exit gate:** run two separate local identities against the Rust relay; verify a real ML-KEM/HKDF/AES-GCM message roundtrip, exact outbox retry, duplicate inbox recovery, prekey deletion and ACK ordering.
 
