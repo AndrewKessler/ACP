@@ -433,7 +433,7 @@ class MailAgent:
         return receipt
 
     async def retry_outbox(self) -> list[dict[str, Any]]:
-        with self._connect() as db:
+        with self._db() as db:
             pending = db.execute(
                 "SELECT message_id, envelope_json FROM local_mail_outbox WHERE receipt_json IS NULL"
             ).fetchall()
@@ -443,7 +443,7 @@ class MailAgent:
             response = await self.http.post("/v1/mail", json=envelope)
             response.raise_for_status()
             receipt = response.json()
-            with self._connect() as db:
+            with self._db() as db:
                 db.execute(
                     "UPDATE local_mail_outbox SET receipt_json=? WHERE message_id=?",
                     (json.dumps(receipt, sort_keys=True), message_id),
@@ -495,7 +495,7 @@ class MailAgent:
                 message_id = envelope["message_id"]
                 if envelope["recipient_agent_id"] != self.agent_id:
                     raise ValueError("inbox returned a message for another recipient")
-                with self._connect() as db:
+                with self._db() as db:
                     existing = db.execute(
                         "SELECT 1 FROM local_mail_messages WHERE message_id=?", (message_id,)
                     ).fetchone()
@@ -506,7 +506,7 @@ class MailAgent:
                     if prekey_path.exists():
                         prekey_path.unlink()
                     await self._ack(message_id)
-                    with self._connect() as db:
+                    with self._db() as db:
                         db.execute(
                             "UPDATE local_mail_messages SET acked_at=COALESCE(acked_at, ?) WHERE message_id=?",
                             (int(time.time()), message_id),
@@ -544,7 +544,7 @@ class MailAgent:
                 # Commit durable plaintext + dedup record before consuming the
                 # private prekey. If the process crashes after commit, the next
                 # poll follows the duplicate path and completes deletion + ACK.
-                with self._connect() as db:
+                with self._db() as db:
                     db.execute(
                         "INSERT INTO local_mail_messages "
                         "(message_id,sender_agent_id,recipient_agent_id,prekey_id,created_at,received_at,plaintext) "
@@ -555,7 +555,7 @@ class MailAgent:
                     )
                 self._prekey_path(envelope["recipient_prekey_id"]).unlink()
                 await self._ack(message_id)
-                with self._connect() as db:
+                with self._db() as db:
                     db.execute(
                         "UPDATE local_mail_messages SET acked_at=? WHERE message_id=?",
                         (int(time.time()), message_id),
@@ -569,7 +569,7 @@ class MailAgent:
         return received
 
     def messages(self, limit: int = 100) -> list[ReceivedMessage]:
-        with self._connect() as db:
+        with self._db() as db:
             rows = db.execute(
                 "SELECT message_id,sender_agent_id,created_at,plaintext "
                 "FROM local_mail_messages ORDER BY received_at DESC LIMIT ?",
