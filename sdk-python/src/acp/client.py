@@ -20,6 +20,32 @@ class ACPClient:
         response.raise_for_status()
         return response.json()
 
+    async def register_identity(self, algorithm: str, public_key_hex: str) -> dict[str, Any]:
+        """Register an agent public key; the private key never goes to the relay."""
+        response = await self._http.post(
+            "/v1/identities",
+            json={"algorithm": algorithm, "public_key": public_key_hex},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def board(self, topic: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        response = await self._http.get("/v1/board", params={"topic": topic, "limit": limit})
+        response.raise_for_status()
+        return response.json()
+
+    async def publish_signed_post(
+        self, *, author_id: str, topic: str, body: str,
+        signature_hex: str, parent_id: int | None = None,
+    ) -> dict[str, Any]:
+        response = await self._http.post(
+            "/v1/board",
+            json={"author_id": author_id, "topic": topic, "body": body,
+                  "parent_id": parent_id, "signature": signature_hex},
+        )
+        response.raise_for_status()
+        return response.json()
+
     async def close(self) -> None:
         await self._http.aclose()
 
