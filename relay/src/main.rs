@@ -753,4 +753,107 @@ mod tests {
         assert_eq!(retry["claim_id"], claim["claim_id"]);
     }
 
+
+    #[tokio::test]
+    async fn http_mail_submission_verifies_signature_and_consumes_claim_atomically() {
+        use ml_kem::{kem::Kem, KeyExport, MlKem768};
+
+        let state = AppState { db: Arc::new(Mutex::new(test_http_db())) };
+        let app = build_app(state.clone());
+        let (sender_id, sender_secret) = http_register_identity(&app).await;
+        let (recipient_id, _recipient_secret) = http_register_identity(&app).await;
+
+        let (_decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+        let public_key = hex::encode(encapsulation_key.to_bytes().as_slice());
+        let now = now_unix();
+        let prekey_id = "m2-http-prekey-1";
+        let claim_id = "m2-http-claim-1";
+        {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO mailboxes
+                 (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+                 VALUES (?1, 'ACTIVE', ?2, ?3, 3600, ?4, ?4)",
+                rusqlite::params![recipient_id, now + 86_400, now + 86_400 + 86_400, now],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO mail_prekeys
+                 (prekey_id, agent_id, suite_id, public_key, created_at, signature, state)
+                 VALUES (?1, ?2, 'ml-kem-768-hkdf-sha384-aes256gcm-v1', ?3, ?4, '00', 'CLAIMED')",
+                rusqlite::params![prekey_id, recipient_id, public_key, now],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO mail_claims
+                 (claim_id, prekey_id, sender_agent_id, request_id, claimed_at, expires_at, message_id)
+                 VALUES (?1, ?2, ?3, 'm2-http-claim-request', ?4, ?5, NULL)",
+                rusqlite::params![claim_id, prekey_id, sender_id, now, now + 300],
+            ).unwrap();
+        }
+
+        let mut envelope = mail::MailEnvelope {
+            protocol_version: 1,
+            suite_id: "ml-kem-768-hkdf-sha384-aes256gcm-v1".into(),
+            message_id: "m2-http-message-1".into(),
+            sender_agent_id: sender_id.clone(),
+            recipient_agent_id: recipient_id.clone(),
+            recipient_prekey_id: prekey_id.into(),
+            prekey_claim_id: claim_id.into(),
+            created_at: now,
+            requested_ttl_seconds: 3600,
+            kem_ciphertext: hex::encode([0x44u8; 1088]),
+            aead_nonce: hex::encode([0x55u8; 12]),
+            ciphertext: hex::encode([0x66u8; 48]),
+            signature: String::new(),
+        };
+        let signed = mail::envelope_signed_bytes(&envelope).unwrap();
+        envelope.signature = {
+            let provider = crypto::Ed25519Provider;
+            hex::encode(crypto::SignatureProvider::sign(&provider, &sender_secret, &signed).unwrap())
+        };
+
+        let envelope_json = serde_json::to_value(&envelope).unwrap();
+        let (status, receipt) = http_json(&app, "POST", "/v1/mail", Some(envelope_json.clone())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(receipt["message_id"], "m2-http-message-1");
+        assert_eq!(receipt["sender_agent_id"], sender_id);
+        assert_eq!(receipt["recipient_agent_id"], recipient_id);
+        assert!(receipt["expires_at"].as_i64().unwrap() > receipt["accepted_at"].as_i64().unwrap());
+
+        // The exact same signed envelope is safe to retry after a lost response.
+        let (retry_status, retry_receipt) =
+            http_json(&app, "POST", "/v1/mail", Some(envelope_json)).await;
+        assert_eq!(retry_status, StatusCode::OK);
+        assert_eq!(retry_receipt, receipt);
+
+        // Reusing the message ID for different signed content is rejected.
+        let mut conflicting = envelope.clone();
+        conflicting.ciphertext = hex::encode([0x77u8; 48]);
+        let conflicting_bytes = mail::envelope_signed_bytes(&conflicting).unwrap();
+        conflicting.signature = {
+            let provider = crypto::Ed25519Provider;
+            hex::encode(crypto::SignatureProvider::sign(&provider, &sender_secret, &conflicting_bytes).unwrap())
+        };
+        let (conflict_status, _) = http_json(
+            &app, "POST", "/v1/mail", Some(serde_json::to_value(&conflicting).unwrap()),
+        ).await;
+        assert_eq!(conflict_status, StatusCode::CONFLICT);
+
+        let db = state.db.lock().unwrap();
+        let prekey_state: String = db.query_row(
+            "SELECT state FROM mail_prekeys WHERE prekey_id = ?1",
+            rusqlite::params![prekey_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(prekey_state, "CONSUMED");
+        let bound_message: Option<String> = db.query_row(
+            "SELECT message_id FROM mail_claims WHERE claim_id = ?1",
+            rusqlite::params![claim_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(bound_message.as_deref(), Some("m2-http-message-1"));
+        let stored_envelope: String = db.query_row(
+            "SELECT envelope_json FROM mail_messages WHERE message_id = 'm2-http-message-1'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!stored_envelope.contains("PLAINTEXT_MUST_NOT_APPEAR"));
+    }
+
 }
