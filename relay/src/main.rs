@@ -811,6 +811,20 @@ mod tests {
             hex::encode(crypto::SignatureProvider::sign(&provider, &sender_secret, &signed).unwrap())
         };
 
+        // The v1 envelope is strict: unknown plaintext/application fields are rejected.
+        let mut with_unknown_field = serde_json::to_value(&envelope).unwrap();
+        with_unknown_field["plaintext"] = serde_json::Value::String("must-not-be-accepted".into());
+        let (unknown_status, _) =
+            http_json(&app, "POST", "/v1/mail", Some(with_unknown_field)).await;
+        assert_eq!(unknown_status, StatusCode::BAD_REQUEST);
+
+        let mut bad_signature = envelope.clone();
+        bad_signature.signature = "00".into();
+        let (bad_signature_status, _) = http_json(
+            &app, "POST", "/v1/mail", Some(serde_json::to_value(&bad_signature).unwrap()),
+        ).await;
+        assert_eq!(bad_signature_status, StatusCode::UNAUTHORIZED);
+
         let envelope_json = serde_json::to_value(&envelope).unwrap();
         let (status, receipt) = http_json(&app, "POST", "/v1/mail", Some(envelope_json.clone())).await;
         assert_eq!(status, StatusCode::CREATED);
@@ -853,7 +867,9 @@ mod tests {
             "SELECT envelope_json FROM mail_messages WHERE message_id = 'm2-http-message-1'",
             [], |row| row.get(0),
         ).unwrap();
-        assert!(!stored_envelope.contains("PLAINTEXT_MUST_NOT_APPEAR"));
+        assert!(!stored_envelope.contains("plaintext"));
+        assert!(stored_envelope.contains("kem_ciphertext"));
+        assert!(stored_envelope.contains("ciphertext"));
     }
 
 }
