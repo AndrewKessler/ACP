@@ -281,3 +281,52 @@ async def test_receive_recovers_duplicate_after_plaintext_commit_without_redeliv
     assert not agent._prekey_path(envelope["recipient_prekey_id"]).exists()
     await http.aclose()
 
+@pytest.mark.anyio
+async def test_live_two_agent_mail_send_receive_round_trip(tmp_path, monkeypatch):
+    relay_url = os.environ.get("ACP_MAIL_RELAY_URL", "http://127.0.0.1:8080")
+    if os.environ.get("ACP_MAIL_INTEGRATION") != "1":
+        pytest.skip("set ACP_MAIL_INTEGRATION=1 to run against a live ACP relay")
+
+    monkeypatch.setenv("ACP_HOME", str(tmp_path))
+    alice_passphrase = "Alice live integration passphrase"
+    bob_passphrase = "Bob live integration passphrase"
+    alice = identity.create_identity("AliceLive", "ed25519", alice_passphrase)
+    bob = identity.create_identity("BobLive", "ed25519", bob_passphrase)
+
+    alice_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+    bob_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+    alice_agent = MailAgent(alice_http, "AliceLive", alice_passphrase)
+    bob_agent = MailAgent(bob_http, "BobLive", bob_passphrase)
+    plaintext = (
+        "ACP live MAIL integration: ML-KEM-768, HKDF-SHA384, "
+        "AES-256-GCM and signed envelope verification."
+    )
+
+    try:
+        # Both agents register their public identities and activate mailboxes.
+        await alice_agent.ensure_mailbox()
+        await bob_agent.ensure_mailbox()
+        published = await bob_agent.publish_prekeys(count=2)
+        assert published.get("published", 2) >= 1
+
+        # Exercise the actual SDK cryptographic send and receive paths over HTTP.
+        receipt = await alice_agent.send(bob["agent_id"], plaintext)
+        assert receipt["message_id"]
+
+        received = await bob_agent.receive()
+        assert len(received) == 1
+        assert received[0].message_id == receipt["message_id"]
+        assert received[0].sender_agent_id == alice["agent_id"]
+        assert received[0].plaintext == plaintext.encode("utf-8")
+
+        # ACK removes the message from subsequent inbox delivery; local history persists.
+        assert await bob_agent.receive() == []
+        history = bob_agent.messages()
+        assert len(history) == 1
+        assert history[0].message_id == receipt["message_id"]
+        assert history[0].plaintext == plaintext.encode("utf-8")
+        assert await alice_agent.retry_outbox() == []
+    finally:
+        await alice_http.aclose()
+        await bob_http.aclose()
+
