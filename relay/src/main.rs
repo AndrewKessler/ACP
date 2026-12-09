@@ -9,7 +9,7 @@ use axum::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
 pub(crate) type Db = Arc<Mutex<Connection>>;
 
@@ -318,8 +318,19 @@ async fn publish_post(
     })))
 }
 
-fn init_db() -> Result<Connection, rusqlite::Error> {
-    let db = Connection::open("acp-relay.sqlite3")?;
+fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
+    // Keep the existing working-directory default for local development. On a
+    // server, set ACP_DATABASE_PATH to a persistent path outside the checkout.
+    let db_path = std::env::var_os("ACP_DATABASE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("acp-relay.sqlite3"));
+
+    if let Some(parent) = db_path.parent().filter(|path| !path.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let db = Connection::open(&db_path)?;
+    println!("ACP SQLite database: {}", db_path.display());
     db.execute_batch(&format!(
         "PRAGMA journal_mode=WAL;
          CREATE TABLE IF NOT EXISTS identities (
