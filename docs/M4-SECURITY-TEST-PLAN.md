@@ -59,9 +59,11 @@ M4 is a proof-of-concept security test programme. Passing these tests does not c
 
 ## M4F — Resource-abuse review
 
-The relay now applies a 640 KiB HTTP request-body limit, a 30-second request timeout and a 128-request global concurrency ceiling. The deployment Nginx example adds per-client-IP request and connection limits; these limits must be enabled at the public edge because the relay binds to loopback and otherwise sees the reverse proxy as its peer. Do not trust arbitrary forwarded-IP headers in the application.
+The relay now applies a 640 KiB HTTP request-body limit, a 30-second request timeout, a 128-request global concurrency ceiling, and a fixed-window limit of 300 cryptographically authenticated MAIL actions per agent per minute. The per-agent quota is recorded in SQLite and is shared by requests handled by the same database.
 
-Per-agent quotas/rate limits after cryptographic authentication, database growth limits, and a defined cleanup/retention policy remain outstanding. The in-process concurrency ceiling is per relay process, not a distributed quota. These controls are an initial abuse-resistance layer, not a complete DDoS defence or production abuse-control system.
+The deployment Nginx example adds per-client-IP request limits (10 requests/second with a burst of 20) and a 20-connection per-IP ceiling. These limits must be enabled at the public edge because the relay binds to loopback and otherwise sees the reverse proxy as its peer. Do not trust arbitrary forwarded-IP headers in the application.
+
+Database growth limits and a defined cleanup/retention policy remain outstanding. The in-process concurrency ceiling is per relay process, not a distributed quota. The Nginx settings are an initial deployment baseline and should be load-tested and tuned for expected client populations. These controls are not a complete DDoS defence or production abuse-control system.
 
 ## Acceptance criteria
 
