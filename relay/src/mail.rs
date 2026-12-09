@@ -823,8 +823,17 @@ fn envelope_hash(signed_bytes: &[u8], signature: &[u8]) -> String {
 
 async fn submit_mail(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     Json(input): Json<MailEnvelope>,
 ) -> Result<(StatusCode, Json<MailReceipt>), (StatusCode, String)> {
+    // MAIL submission has a single canonical request target. Reject query
+    // strings and alternate targets rather than silently accepting unsigned
+    // request metadata.
+    let actual_target = uri.path_and_query().map(|value| value.as_str()).unwrap_or(uri.path());
+    if actual_target != "/v1/mail" {
+        return Err((StatusCode::BAD_REQUEST, "MAIL submission request target is not canonical".into()));
+    }
+
     const SUITE_ID: &str = "ml-kem-768-hkdf-sha384-aes256gcm-v1";
     if input.protocol_version != 1
         || input.suite_id != SUITE_ID
