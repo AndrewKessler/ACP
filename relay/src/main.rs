@@ -1010,6 +1010,25 @@ mod tests {
         ).await;
         assert_eq!(bad_signature_status, StatusCode::UNAUTHORIZED);
 
+        // Altering signed ciphertext while retaining the original signature
+        // must fail before the relay consumes the one-time claim.
+        let mut tampered_ciphertext = envelope.clone();
+        tampered_ciphertext.ciphertext = hex::encode([0x77u8; 48]);
+        let (tampered_ciphertext_status, _) = http_json(
+            &app, "POST", "/v1/mail",
+            Some(serde_json::to_value(&tampered_ciphertext).unwrap()),
+        ).await;
+        assert_eq!(tampered_ciphertext_status, StatusCode::UNAUTHORIZED);
+
+        // Recipient identity is also covered by the sender's envelope signature.
+        let mut tampered_recipient = envelope.clone();
+        tampered_recipient.recipient_agent_id = "different-recipient".into();
+        let (tampered_recipient_status, _) = http_json(
+            &app, "POST", "/v1/mail",
+            Some(serde_json::to_value(&tampered_recipient).unwrap()),
+        ).await;
+        assert_eq!(tampered_recipient_status, StatusCode::UNAUTHORIZED);
+
         let envelope_json = serde_json::to_value(&envelope).unwrap();
 
         // MAIL submission accepts only its canonical path; query parameters
