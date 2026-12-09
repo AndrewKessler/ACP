@@ -579,6 +579,42 @@ mod tests {
         app.clone().oneshot(request).await.unwrap().status()
     }
 
+    async fn http_ack_mail_with_unsigned_query(
+        app: &Router,
+        agent_id: &str,
+        secret_key: &[u8],
+        message_id: &str,
+        nonce: &str,
+    ) -> StatusCode {
+        use axum::body::Body;
+        use axum::http::Request;
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        let signed_target = format!("/v1/mail/{message_id}/ack");
+        let transmitted_target = format!("{signed_target}?unexpected=1");
+        let body_hash = Sha256::digest(b"");
+        let mut fields = Vec::new();
+        http_push_field(&mut fields, b"POST");
+        http_push_field(&mut fields, signed_target.as_bytes());
+        http_push_field(&mut fields, &body_hash);
+        let timestamp = now_unix();
+        let signature = http_sign_action(
+            agent_id, secret_key, b"ACP-MAIL-HTTP-REQUEST\\0v1",
+            timestamp, nonce, &fields,
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri(&transmitted_target)
+            .header("x-acp-agent-id", agent_id)
+            .header("x-acp-timestamp", timestamp.to_string())
+            .header("x-acp-nonce", nonce)
+            .header("x-acp-signature", signature)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
     async fn http_ack_mail(
         app: &Router,
         agent_id: &str,
@@ -1113,6 +1149,14 @@ mod tests {
             "a3112233445566778899aabbccddeeff",
         ).await;
         assert_eq!(unsigned_query_status, StatusCode::BAD_REQUEST);
+
+        // ACK query parameters must not be accepted unless included in the
+        // exact signed request target.
+        let unsigned_ack_query = http_ack_mail_with_unsigned_query(
+            &app, &recipient_id, &recipient_secret, "inbox-message-1",
+            "a4112233445566778899aabbccddeeff",
+        ).await;
+        assert_eq!(unsigned_ack_query, StatusCode::BAD_REQUEST);
 
         // A different mailbox owner cannot ACK a message addressed to this recipient.
         let cross_agent_ack = http_ack_mail(
