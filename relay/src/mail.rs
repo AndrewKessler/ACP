@@ -27,6 +27,8 @@ const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
 const AES_256_GCM_NONCE_BYTES: usize = 12;
 const MAX_MAIL_CIPHERTEXT_BYTES: usize = 256 * 1024;
 const TOMBSTONE_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+const AGENT_RATE_WINDOW_SECONDS: i64 = 60;
+const MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW: i64 = 300;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -63,6 +65,40 @@ fn signed_action_bytes(domain: &[u8], agent_id: &str, timestamp: i64, nonce: &st
     out
 }
 
+fn enforce_agent_rate_limit(
+    db: &Connection,
+    agent_id: &str,
+    now: i64,
+) -> Result<(), (StatusCode, String)> {
+    let window_start = now - now.rem_euclid(AGENT_RATE_WINDOW_SECONDS);
+    db.execute(
+        "INSERT INTO mail_agent_rate_limits (agent_id, window_start, request_count)
+         VALUES (?1, ?2, 1)
+         ON CONFLICT(agent_id) DO UPDATE SET
+             request_count = CASE
+                 WHEN mail_agent_rate_limits.window_start = excluded.window_start
+                 THEN mail_agent_rate_limits.request_count + 1
+                 ELSE 1
+             END,
+             window_start = excluded.window_start",
+        params![agent_id, window_start],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let count: i64 = db.query_row(
+        "SELECT request_count FROM mail_agent_rate_limits WHERE agent_id = ?1",
+        params![agent_id],
+        |row| row.get(0),
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if count > MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "authenticated agent request rate exceeded; retry after the current minute".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_action(
     db: &Connection,
     agent_id: &str,
@@ -96,6 +132,10 @@ fn verify_action(
     let message = signed_action_bytes(domain, agent_id, timestamp, nonce, fields);
     provider.verify(&public_key, &message, &signature)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid MAIL action signature".into()))?;
+
+    // Count only cryptographically authenticated requests; unauthenticated
+    // callers cannot consume another agent's quota by spoofing its ID.
+    enforce_agent_rate_limit(db, agent_id, now)?;
 
     db.execute(
         "DELETE FROM mail_auth_nonces WHERE expires_at < ?1",
@@ -1156,6 +1196,11 @@ pub fn schema_sql() -> &'static str {
          expires_at INTEGER NOT NULL,
          PRIMARY KEY(agent_id, nonce)
      );
+     CREATE TABLE IF NOT EXISTS mail_agent_rate_limits (
+         agent_id TEXT PRIMARY KEY REFERENCES identities(agent_id),
+         window_start INTEGER NOT NULL,
+         request_count INTEGER NOT NULL
+     );
      CREATE TABLE IF NOT EXISTS mail_lease_challenges (
          challenge_id TEXT PRIMARY KEY,
          agent_id TEXT NOT NULL REFERENCES mailboxes(agent_id),
@@ -1815,6 +1860,22 @@ mod tests {
         ).unwrap();
         assert_eq!(claimed_count, 1);
         assert_eq!(claim_count, 1);
+    }
+
+    #[test]
+    fn authenticated_agent_rate_limit_rejects_request_301_in_same_minute() {
+        let db = test_mail_db();
+        let (agent_id, _) = test_registered_identity(&db);
+        let now = now_unix();
+
+        for _ in 0..MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW {
+            enforce_agent_rate_limit(&db, &agent_id, now).unwrap();
+        }
+        let limited = enforce_agent_rate_limit(&db, &agent_id, now).unwrap_err();
+        assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
+
+        // The next fixed window starts with a fresh allowance.
+        enforce_agent_rate_limit(&db, &agent_id, now + AGENT_RATE_WINDOW_SECONDS).unwrap();
     }
 
     #[test]
