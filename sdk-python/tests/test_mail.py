@@ -307,7 +307,7 @@ async def test_live_two_agent_mail_send_receive_round_trip(tmp_path, monkeypatch
         await alice_agent.ensure_mailbox()
         await bob_agent.ensure_mailbox()
         published = await bob_agent.publish_prekeys(count=2)
-        assert published.get("published", 2) >= 1
+        assert published["published"] >= 1
 
         # Exercise the actual SDK cryptographic send and receive paths over HTTP.
         receipt = await alice_agent.send(bob["agent_id"], plaintext)
