@@ -1436,6 +1436,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prekey_publication_is_rejected_after_lease_expiry_without_prior_status_poll() {
+        use ml_kem::{kem::Kem, KeyExport, MlKem768};
+
+        let db = test_mail_db();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+        let register = signed_register_input(
+            &agent_id, &secret_key, "c1112233445566778899aabbccddeeff", now_unix(),
+        );
+        register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+
+        let now = now_unix();
+        {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "UPDATE mailboxes SET lease_expires_at=?2, grace_until=?3 WHERE agent_id=?1",
+                params![agent_id, now - 1, now + 600],
+            ).unwrap();
+        }
+
+        let (_decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+        let mut prekey = PrekeyInput {
+            prekey_id: "expired-mailbox-prekey".into(),
+            suite_id: "ml-kem-768-hkdf-sha384-aes256gcm-v1".into(),
+            public_key: hex::encode(encapsulation_key.to_bytes().as_slice()),
+            created_at: now,
+            expires_at: None,
+            signature: String::new(),
+        };
+        let prekey_bytes = prekey_signed_bytes(&agent_id, &prekey).unwrap();
+        prekey.signature = hex::encode(
+            crypto::SignatureProvider::sign(
+                &crypto::Ed25519Provider, &secret_key, &prekey_bytes,
+            ).unwrap(),
+        );
+        let mut batch_bytes = Vec::new();
+        push_field(&mut batch_bytes, &prekey_bytes);
+        push_field(&mut batch_bytes, &hex::decode(&prekey.signature).unwrap());
+        let nonce = "c2112233445566778899aabbccddeeff";
+        let timestamp = now_unix();
+        let signature = sign_test_action(
+            &agent_id, &secret_key, b"ACP-MAIL-PREKEY-BATCH\\0v1",
+            timestamp, nonce, &batch_bytes,
+        );
+        let rejected = publish_prekeys(
+            State(state.clone()), Path(agent_id.clone()),
+            Json(PublishPrekeysRequest {
+                agent_id: agent_id.clone(), timestamp, nonce: nonce.into(),
+                signature, prekeys: vec![prekey],
+            }),
+        ).await.unwrap_err();
+        assert_eq!(rejected.0, StatusCode::CONFLICT);
+        assert!(rejected.1.contains("ACTIVE"));
+
+        let db = state.db.lock().unwrap();
+        let mailbox_state: String = db.query_row(
+            "SELECT state FROM mailboxes WHERE agent_id=?1",
+            params![agent_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(mailbox_state, "GRACE");
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_prekeys WHERE agent_id=?1",
+            params![agent_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     async fn signed_prekey_publication_and_claim_are_idempotent_and_burn_on_expiry() {
         use ml_kem::{kem::Kem, KeyExport, MlKem768};
 
