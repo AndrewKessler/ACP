@@ -1866,7 +1866,7 @@ mod tests {
     fn authenticated_agent_rate_limit_rejects_request_301_in_same_minute() {
         let db = test_mail_db();
         let (agent_id, secret_key) = test_registered_identity(&db);
-        let domain = b"ACP-MAIL-RATE-LIMIT-TEST\\0v1";
+        let domain = b"ACP-MAIL-RATE-LIMIT-TEST\0v1";
         let fields = b"authenticated request";
         let timestamp = now_unix();
 
