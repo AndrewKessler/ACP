@@ -135,3 +135,61 @@ async def test_local_mail_prekey_is_encrypted_and_can_be_consumed(tmp_path, monk
     with pytest.raises(FileNotFoundError):
         agent._load_prekey(prekey_id)
     await http.aclose()
+
+@pytest.mark.anyio
+async def test_outbox_retry_preserves_pending_envelope_until_receipt(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACP_HOME", str(tmp_path))
+    identity.create_identity("Alice", "ed25519", "correct horse battery")
+    attempts = 0
+    receipt = {
+        "message_id": "outbox-message-1",
+        "sender_agent_id": "sender",
+        "recipient_agent_id": "recipient",
+        "accepted_at": 100,
+        "expires_at": 200,
+    }
+
+    def handler(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"error": "temporary relay failure"})
+        return httpx.Response(200, json=receipt)
+
+    http = httpx.AsyncClient(
+        base_url="http://relay.test",
+        transport=httpx.MockTransport(handler),
+    )
+    agent = MailAgent(http, "Alice", "correct horse battery")
+    envelope = {"message_id": "outbox-message-1", "ciphertext": "opaque"}
+    with agent._db() as db:
+        db.execute(
+            "INSERT INTO local_mail_outbox "
+            "(message_id, envelope_json, created_at, receipt_json) VALUES (?, ?, ?, NULL)",
+            ("outbox-message-1", json.dumps(envelope), 100),
+        )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await agent.retry_outbox()
+
+    with agent._db() as db:
+        pending = db.execute(
+            "SELECT receipt_json FROM local_mail_outbox WHERE message_id=?",
+            ("outbox-message-1",),
+        ).fetchone()
+    assert pending == (None,)
+
+    recovered = await agent.retry_outbox()
+    assert recovered == [receipt]
+    assert attempts == 2
+
+    with agent._db() as db:
+        stored = db.execute(
+            "SELECT receipt_json FROM local_mail_outbox WHERE message_id=?",
+            ("outbox-message-1",),
+        ).fetchone()
+    assert json.loads(stored[0]) == receipt
+    assert await agent.retry_outbox() == []
+    assert attempts == 2
+    await http.aclose()
+
