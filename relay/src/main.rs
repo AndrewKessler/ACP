@@ -15,10 +15,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tower_http::{
-    limit::{ConcurrencyLimitLayer, RequestBodyLimitLayer},
-    timeout::TimeoutLayer,
-};
+use tower::limit::ConcurrencyLimitLayer;
+use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 
 const MAX_REQUEST_BODY_BYTES: usize = 640 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
