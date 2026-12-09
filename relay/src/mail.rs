@@ -1477,7 +1477,7 @@ mod tests {
         let nonce = "c2112233445566778899aabbccddeeff";
         let timestamp = now_unix();
         let signature = sign_test_action(
-            &agent_id, &secret_key, b"ACP-MAIL-PREKEY-BATCH\\0v1",
+            &agent_id, &secret_key, b"ACP-MAIL-PREKEY-BATCH\0v1",
             timestamp, nonce, &batch_bytes,
         );
         let rejected = publish_prekeys(
