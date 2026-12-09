@@ -378,7 +378,7 @@ fn build_app(state: AppState) -> Router {
         .merge(mail::routes())
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
-        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
+        .layer(TimeoutLayer::new(REQUEST_TIMEOUT))
         .with_state(state)
 }
 
