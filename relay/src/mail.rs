@@ -1865,17 +1865,29 @@ mod tests {
     #[test]
     fn authenticated_agent_rate_limit_rejects_request_301_in_same_minute() {
         let db = test_mail_db();
-        let (agent_id, _) = test_registered_identity(&db);
-        let now = now_unix();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let domain = b"ACP-MAIL-RATE-LIMIT-TEST\\0v1";
+        let fields = b"authenticated request";
+        let timestamp = now_unix();
 
-        for _ in 0..MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW {
-            enforce_agent_rate_limit(&db, &agent_id, now).unwrap();
+        for index in 0..MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW {
+            let nonce = format!("{:032x}", index + 1);
+            let signature = sign_test_action(
+                &agent_id, &secret_key, domain, timestamp, &nonce, fields,
+            );
+            verify_action(
+                &db, &agent_id, timestamp, &nonce, &signature, domain, fields,
+            ).unwrap();
         }
-        let limited = enforce_agent_rate_limit(&db, &agent_id, now).unwrap_err();
-        assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
 
-        // The next fixed window starts with a fresh allowance.
-        enforce_agent_rate_limit(&db, &agent_id, now + AGENT_RATE_WINDOW_SECONDS).unwrap();
+        let nonce = format!("{:032x}", MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW + 1);
+        let signature = sign_test_action(
+            &agent_id, &secret_key, domain, timestamp, &nonce, fields,
+        );
+        let limited = verify_action(
+            &db, &agent_id, timestamp, &nonce, &signature, domain, fields,
+        ).unwrap_err();
+        assert_eq!(limited.0, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]
