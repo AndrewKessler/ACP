@@ -1021,6 +1021,7 @@ struct MailAckReceipt {
 
 async fn ack_mail(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     Path(message_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<MailAckReceipt>, (StatusCode, String)> {
@@ -1035,6 +1036,14 @@ async fn ack_mail(
     let signature = required_header(&headers, "x-acp-signature")?;
     if agent_id.trim().is_empty() || agent_id.len() > 256 {
         return Err((StatusCode::BAD_REQUEST, "invalid x-acp-agent-id".into()));
+    }
+
+    // The signed ACK target is exact: reject query strings and alternate
+    // encodings of the path that Axum might otherwise normalise during routing.
+    let expected_target = format!("/v1/mail/{message_id}/ack");
+    let actual_target = uri.path_and_query().map(|value| value.as_str()).unwrap_or(uri.path());
+    if actual_target != expected_target {
+        return Err((StatusCode::BAD_REQUEST, "ACK request target is not canonical".into()));
     }
 
     let fields = ack_request_fields(&message_id);
