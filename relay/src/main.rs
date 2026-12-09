@@ -1011,6 +1011,14 @@ mod tests {
         assert_eq!(bad_signature_status, StatusCode::UNAUTHORIZED);
 
         let envelope_json = serde_json::to_value(&envelope).unwrap();
+
+        // MAIL submission accepts only its canonical path; query parameters
+        // are not part of the signed envelope and must not be silently ignored.
+        let (unsigned_query_status, _) = http_json(
+            &app, "POST", "/v1/mail?unexpected=1", Some(envelope_json.clone()),
+        ).await;
+        assert_eq!(unsigned_query_status, StatusCode::BAD_REQUEST);
+
         let (status, receipt) = http_json(&app, "POST", "/v1/mail", Some(envelope_json.clone())).await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(receipt["message_id"], "m2-http-message-1");
