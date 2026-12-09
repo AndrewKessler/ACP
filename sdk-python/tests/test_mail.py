@@ -193,3 +193,90 @@ async def test_outbox_retry_preserves_pending_envelope_until_receipt(tmp_path, m
     assert attempts == 2
     await http.aclose()
 
+@pytest.mark.anyio
+async def test_receive_recovers_duplicate_after_plaintext_commit_without_redelivery(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ACP_HOME", str(tmp_path))
+    alice = identity.create_identity("Alice", "ed25519", "correct horse battery")
+    bob = identity.create_identity("Bob", "ed25519", "another secure passphrase")
+    bob_document, bob_secret = identity.load_identity("Bob", "another secure passphrase")
+
+    http = httpx.AsyncClient(
+        base_url="http://relay.test",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={})
+        ),
+    )
+    agent = MailAgent(http, "Alice", "correct horse battery")
+    envelope = {
+        "protocol_version": 1,
+        "suite_id": SUITE_ID,
+        "message_id": "recipient-recovery-message-1",
+        "sender_agent_id": bob["agent_id"],
+        "recipient_agent_id": alice["agent_id"],
+        "recipient_prekey_id": "recovery-prekey-1",
+        "prekey_claim_id": "recovery-claim-1",
+        "created_at": 1_700_000_000,
+        "requested_ttl_seconds": 3600,
+        "kem_ciphertext": "11" * 1088,
+        "aead_nonce": "22" * 12,
+        "ciphertext": "33" * 32,
+        "signature": "",
+    }
+    envelope["signature"] = identity.sign_message(
+        bob_document["algorithm"],
+        bob_secret,
+        __import__("acp.mail", fromlist=["envelope_signed_bytes"]).envelope_signed_bytes(envelope),
+    ).hex()
+    fingerprint = envelope_fingerprint(envelope)
+    plaintext = b"already committed before simulated crash"
+
+    with agent._db() as db:
+        db.execute(
+            "INSERT INTO local_mail_messages "
+            "(message_id,sender_agent_id,recipient_agent_id,prekey_id,created_at,"
+            "received_at,plaintext,envelope_hash,acked_at) "
+            "VALUES (?,?,?,?,?,?,?,?,NULL)",
+            (
+                envelope["message_id"], bob["agent_id"], alice["agent_id"],
+                envelope["recipient_prekey_id"], envelope["created_at"],
+                1_700_000_001, plaintext, fingerprint,
+            ),
+        )
+
+    async def inbox_page(limit, cursor):
+        assert cursor is None
+        return {"messages": [{"envelope": envelope}], "next_cursor": None}
+
+    async def public_identity(agent_id):
+        assert agent_id == bob["agent_id"]
+        return bob_document | {"agent_id": bob["agent_id"]}
+
+    acknowledgements = []
+
+    async def acknowledge(message_id):
+        acknowledgements.append(message_id)
+        return {"message_id": message_id, "status": "ACKED"}
+
+    agent._fetch_inbox_page = inbox_page
+    agent._public_identity = public_identity
+    agent._ack = acknowledge
+
+    assert await agent.receive() == []
+    assert await agent.receive() == []
+    assert acknowledgements == [envelope["message_id"], envelope["message_id"]]
+
+    stored = agent.messages()
+    assert len(stored) == 1
+    assert stored[0].plaintext == plaintext
+    with agent._db() as db:
+        row = db.execute(
+            "SELECT envelope_hash, acked_at FROM local_mail_messages WHERE message_id=?",
+            (envelope["message_id"],),
+        ).fetchone()
+    assert row[0] == fingerprint
+    assert row[1] is not None
+    assert not agent._prekey_path(envelope["recipient_prekey_id"]).exists()
+    await http.aclose()
+
