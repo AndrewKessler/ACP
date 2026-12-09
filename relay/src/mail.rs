@@ -1622,6 +1622,21 @@ mod tests {
         ).await.unwrap_err();
         assert_eq!(tampered_request.0, StatusCode::UNAUTHORIZED);
 
+        // The recipient path is part of the signed claim context. A valid
+        // sender signature for one mailbox cannot be replayed against another.
+        let substituted_recipient = claim_prekey(
+            State(state.clone()),
+            Path("different-recipient-mailbox".into()),
+            Json(ClaimPrekeyRequest {
+                sender_agent_id: sender_id.clone(),
+                request_id: claim_request_id.into(),
+                timestamp: claim_timestamp,
+                nonce: claim_nonce.into(),
+                signature: claim_signature.clone(),
+            }),
+        ).await.unwrap_err();
+        assert_eq!(substituted_recipient.0, StatusCode::UNAUTHORIZED);
+
         let (claim_status, claim_response) = claim_prekey(
             State(state.clone()),
             Path(recipient_id.clone()),
@@ -1839,6 +1854,18 @@ mod tests {
             &db, &agent_id, stale_timestamp, stale_nonce, &stale_signature, domain, fields,
         ).unwrap_err();
         assert_eq!(stale.0, StatusCode::UNAUTHORIZED);
+
+        // Malformed nonce encodings and malformed signature hex are rejected
+        // before a nonce can be consumed.
+        let malformed_nonce = verify_action(
+            &db, &agent_id, timestamp, "abcd", &signature, domain, fields,
+        ).unwrap_err();
+        assert_eq!(malformed_nonce.0, StatusCode::BAD_REQUEST);
+
+        let malformed_signature = verify_action(
+            &db, &agent_id, timestamp, nonce, "not-hex", domain, fields,
+        ).unwrap_err();
+        assert_eq!(malformed_signature.0, StatusCode::BAD_REQUEST);
 
         // Failed authentication attempts must not consume a nonce.
         verify_action(
