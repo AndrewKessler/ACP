@@ -281,8 +281,11 @@ async def test_receive_recovers_duplicate_after_plaintext_commit_without_redeliv
     assert not agent._prekey_path(envelope["recipient_prekey_id"]).exists()
     await http.aclose()
 
+@pytest.mark.parametrize("signature_algorithm", ["ed25519", "ml-dsa-65"])
 @pytest.mark.anyio
-async def test_live_two_agent_mail_send_receive_round_trip(tmp_path, monkeypatch):
+async def test_live_two_agent_mail_send_receive_round_trip(
+    tmp_path, monkeypatch, signature_algorithm
+):
     relay_url = os.environ.get("ACP_MAIL_RELAY_URL", "http://127.0.0.1:8080")
     if os.environ.get("ACP_MAIL_INTEGRATION") != "1":
         pytest.skip("set ACP_MAIL_INTEGRATION=1 to run against a live ACP relay")
@@ -290,8 +293,8 @@ async def test_live_two_agent_mail_send_receive_round_trip(tmp_path, monkeypatch
     monkeypatch.setenv("ACP_HOME", str(tmp_path))
     alice_passphrase = "Alice live integration passphrase"
     bob_passphrase = "Bob live integration passphrase"
-    alice = identity.create_identity("AliceLive", "ed25519", alice_passphrase)
-    bob = identity.create_identity("BobLive", "ed25519", bob_passphrase)
+    alice = identity.create_identity("AliceLive", signature_algorithm, alice_passphrase)
+    bob = identity.create_identity("BobLive", signature_algorithm, bob_passphrase)
 
     alice_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
     bob_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
