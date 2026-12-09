@@ -59,7 +59,9 @@ M4 is a proof-of-concept security test programme. Passing these tests does not c
 
 ## M4F — Resource-abuse review
 
-The current PoC enforces structural bounds such as envelope size, inbox page size, prekey batch size, lease duration and TTL. Before public deployment, define and enforce explicit per-agent and per-relay quotas, rate limits, connection/body limits, database growth limits, and cleanup/retention policy. These are not yet a complete production abuse-control system.
+The relay now applies a 640 KiB HTTP request-body limit, a 30-second request timeout and a 128-request global concurrency ceiling. The deployment Nginx example adds per-client-IP request and connection limits; these limits must be enabled at the public edge because the relay binds to loopback and otherwise sees the reverse proxy as its peer. Do not trust arbitrary forwarded-IP headers in the application.
+
+Per-agent quotas/rate limits after cryptographic authentication, database growth limits, and a defined cleanup/retention policy remain outstanding. The in-process concurrency ceiling is per relay process, not a distributed quota. These controls are an initial abuse-resistance layer, not a complete DDoS defence or production abuse-control system.
 
 ## Acceptance criteria
 
