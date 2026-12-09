@@ -3,7 +3,7 @@
 
 use crate::{crypto, AppState};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
@@ -606,11 +606,11 @@ fn required_header<'a>(
         .map_err(|_| (StatusCode::BAD_REQUEST, format!("invalid {name} header")))
 }
 
-fn inbox_request_fields(
+fn inbox_request_target(
     limit: u32,
     before_accepted_at: Option<i64>,
     before_message_id_hex: Option<&str>,
-) -> Vec<u8> {
+) -> String {
     let mut target = format!("/v1/mail/inbox?limit={limit}");
     if let (Some(accepted_at), Some(message_id_hex)) =
         (before_accepted_at, before_message_id_hex)
@@ -619,6 +619,15 @@ fn inbox_request_fields(
             "&before_accepted_at={accepted_at}&before_message_id_hex={message_id_hex}"
         ));
     }
+    target
+}
+
+fn inbox_request_fields(
+    limit: u32,
+    before_accepted_at: Option<i64>,
+    before_message_id_hex: Option<&str>,
+) -> Vec<u8> {
+    let target = inbox_request_target(limit, before_accepted_at, before_message_id_hex);
     let body_hash = Sha256::digest(b"");
     let mut fields = Vec::new();
     push_field(&mut fields, b"GET");
@@ -629,6 +638,7 @@ fn inbox_request_fields(
 
 async fn mail_inbox(
     State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Query(query): Query<MailInboxQuery>,
 ) -> Result<Json<MailInboxPage>, (StatusCode, String)> {
@@ -663,6 +673,19 @@ async fn mail_inbox(
     };
     if query.before_accepted_at.is_some_and(|value| value < 0) {
         return Err((StatusCode::BAD_REQUEST, "cursor timestamp must be non-negative".into()));
+    }
+
+    // Authenticate the exact request target. Query extractors otherwise discard
+    // unknown parameters and normalise ordering, which could make unsigned
+    // request-target changes invisible to the signature check.
+    let expected_target = inbox_request_target(
+        limit,
+        query.before_accepted_at,
+        query.before_message_id_hex.as_deref(),
+    );
+    let actual_target = uri.path_and_query().map(|value| value.as_str()).unwrap_or(uri.path());
+    if actual_target != expected_target {
+        return Err((StatusCode::BAD_REQUEST, "inbox request target is not canonical".into()));
     }
 
     let fields = inbox_request_fields(
