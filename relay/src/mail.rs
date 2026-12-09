@@ -1390,7 +1390,7 @@ mod tests {
             State(state), Path(agent_id),
             Json(RenewLeaseRequest {
                 agent_id: challenge.agent_id.clone(),
-                challenge_id: challenge.challenge_id,
+                challenge_id: challenge.challenge_id.clone(),
                 request_id: "substituted-renewal-request".into(),
                 lease_seconds: Some(lease_seconds), timestamp: renew_timestamp,
                 nonce: renew_nonce.into(), signature: renew_signature,
