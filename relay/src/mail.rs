@@ -1765,7 +1765,7 @@ mod tests {
     fn action_authentication_rejects_tampered_context_and_stale_timestamp() {
         let db = test_mail_db();
         let (agent_id, secret_key) = test_registered_identity(&db);
-        let domain = b"ACP-MAIL-SECURITY-TEST\\0v1";
+        let domain = b"ACP-MAIL-SECURITY-TEST\0v1";
         let fields = b"bound-request-fields";
         let timestamp = now_unix();
         let nonce = "d0112233445566778899aabbccddeeff";
@@ -1775,7 +1775,7 @@ mod tests {
 
         let wrong_domain = verify_action(
             &db, &agent_id, timestamp, nonce, &signature,
-            b"ACP-MAIL-OTHER\\0v1", fields,
+            b"ACP-MAIL-OTHER\0v1", fields,
         ).unwrap_err();
         assert_eq!(wrong_domain.0, StatusCode::UNAUTHORIZED);
 
