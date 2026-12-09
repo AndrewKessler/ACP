@@ -1,0 +1,32 @@
+# ACP relay Nginx rate-limit example.
+#
+# Add the two limit_*_zone directives inside Nginx's http {} block:
+#
+# limit_req_zone  $binary_remote_addr zone=acp_api:10m rate=10r/s;
+# limit_conn_zone $binary_remote_addr zone=acp_conn:10m;
+#
+# Place the location block below inside the TLS-enabled server {} block for
+# relay.your-domain.example. Keep the Rust relay bound to 127.0.0.1:8080.
+# The 640 KiB body limit matches the Rust application limit.
+
+location / {
+    client_max_body_size 640k;
+    client_body_timeout 15s;
+    send_timeout 35s;
+
+    limit_req zone=acp_api burst=20 nodelay;
+    limit_req_status 429;
+    limit_conn acp_conn 20;
+    limit_conn_status 429;
+
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 35s;
+    proxy_read_timeout 35s;
+}
