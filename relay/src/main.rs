@@ -9,7 +9,20 @@ use axum::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tower_http::{
+    limit::{ConcurrencyLimitLayer, RequestBodyLimitLayer},
+    timeout::TimeoutLayer,
+};
+
+const MAX_REQUEST_BODY_BYTES: usize = 640 * 1024;
+const MAX_CONCURRENT_REQUESTS: usize = 128;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) type Db = Arc<Mutex<Connection>>;
 
@@ -365,6 +378,9 @@ fn build_app(state: AppState) -> Router {
         .route("/v1/board", get(list_board).post(publish_post))
         .route("/v1/board/:post_id/thread", get(board_thread))
         .merge(mail::routes())
+        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
+        .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
         .with_state(state)
 }
 
@@ -385,6 +401,32 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn http_request_body_limit_rejects_oversized_payloads_and_health_remains_available() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let state = AppState { db: Arc::new(Mutex::new(test_http_db())) };
+        let app = build_app(state);
+
+        let oversized = Request::builder()
+            .method("POST")
+            .uri("/v1/identities")
+            .header("content-type", "application/json")
+            .body(Body::from(vec![b'x'; MAX_REQUEST_BODY_BYTES + 1]))
+            .unwrap();
+        let response = app.clone().oneshot(oversized).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let health = Request::builder()
+            .method("GET")
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(health).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 
     #[test]
     fn board_pagination_uses_exclusive_stable_cursor() {
