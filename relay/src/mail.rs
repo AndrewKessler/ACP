@@ -273,13 +273,16 @@ async fn renew_lease(
         return Err((StatusCode::BAD_REQUEST, "lease_seconds must be 60..2592000".into()));
     }
     let db = state.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock poisoned".into()))?;
-    let (challenge, expires_at, used): (String, i64, i64) = db.query_row(
-        "SELECT challenge, expires_at, used FROM mail_lease_challenges
+    let (challenge, stored_request_id, expires_at, used): (String, String, i64, i64) = db.query_row(
+        "SELECT challenge, request_id, expires_at, used FROM mail_lease_challenges
          WHERE challenge_id = ?1 AND agent_id = ?2",
         params![input.challenge_id, agent_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
      .ok_or((StatusCode::UNAUTHORIZED, "unknown lease challenge".into()))?;
+    if stored_request_id != input.request_id {
+        return Err((StatusCode::UNAUTHORIZED, "lease request ID does not match its challenge".into()));
+    }
     if used != 0 || expires_at < now_unix() {
         return Err((StatusCode::UNAUTHORIZED, "lease challenge expired or already used".into()));
     }
@@ -393,6 +396,8 @@ async fn publish_prekeys(
     }
     verify_action(&db, &agent_id, input.timestamp, &input.nonce, &input.signature,
         b"ACP-MAIL-PREKEY-BATCH\0v1", &batch_bytes)?;
+    // Refresh time-derived lease state before allowing new prekeys to be published.
+    refresh_mailbox_state(&db, &agent_id, now_unix())?;
     let state_now: String = db.query_row(
         "SELECT state FROM mailboxes WHERE agent_id = ?1", params![agent_id], |row| row.get(0),
     ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1341,6 +1346,93 @@ mod tests {
             }),
         ).await.unwrap_err();
         assert_eq!(replay.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn lease_renewal_rejects_request_id_not_bound_to_challenge() {
+        let db = test_mail_db();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+        let register = signed_register_input(
+            &agent_id, &secret_key, "a1112233445566778899aabbccddeeff", now_unix(),
+        );
+        register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+
+        let original_request_id = "original-renewal-request";
+        let challenge_nonce = "a2112233445566778899aabbccddeeff";
+        let challenge_timestamp = now_unix();
+        let challenge_signature = sign_test_action(
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-CHALLENGE\\0v1",
+            challenge_timestamp, challenge_nonce, original_request_id.as_bytes(),
+        );
+        let challenge = lease_challenge(
+            State(state.clone()), Path(agent_id.clone()),
+            Json(LeaseChallengeRequest {
+                agent_id: agent_id.clone(), request_id: original_request_id.into(),
+                timestamp: challenge_timestamp, nonce: challenge_nonce.into(),
+                signature: challenge_signature,
+            }),
+        ).await.unwrap().1;
+
+        let lease_seconds = DEFAULT_LEASE_SECONDS;
+        let mut fields = Vec::new();
+        push_field(&mut fields, challenge.challenge_id.as_bytes());
+        push_field(&mut fields, challenge.challenge.as_bytes());
+        push_field(&mut fields, b"substituted-renewal-request");
+        fields.extend_from_slice(&lease_seconds.to_be_bytes());
+        let renew_nonce = "a3112233445566778899aabbccddeeff";
+        let renew_timestamp = now_unix();
+        let renew_signature = sign_test_action(
+            &agent_id, &secret_key, b"ACP-MAIL-LEASE-RENEW\\0v1",
+            renew_timestamp, renew_nonce, &fields,
+        );
+        let rejected = renew_lease(
+            State(state), Path(agent_id),
+            Json(RenewLeaseRequest {
+                agent_id: challenge.agent_id.clone(),
+                challenge_id: challenge.challenge_id,
+                request_id: "substituted-renewal-request".into(),
+                lease_seconds: Some(lease_seconds), timestamp: renew_timestamp,
+                nonce: renew_nonce.into(), signature: renew_signature,
+            }),
+        ).await.unwrap_err();
+        assert_eq!(rejected.0, StatusCode::UNAUTHORIZED);
+        assert!(rejected.1.contains("does not match"));
+    }
+
+    #[test]
+    fn mailbox_lease_state_transitions_from_active_to_grace_to_suspended() {
+        let db = test_mail_db();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+        let register = signed_register_input(
+            &agent_id, &secret_key, "b1112233445566778899aabbccddeeff", now_unix(),
+        );
+        // Registration starts ACTIVE.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let created = register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+            assert_eq!(created.1.state, "ACTIVE");
+            {
+                let db = state.db.lock().unwrap();
+                let now = now_unix();
+                db.execute(
+                    "UPDATE mailboxes SET lease_expires_at=?2, grace_until=?3 WHERE agent_id=?1",
+                    params![agent_id, now - 1, now + 60],
+                ).unwrap();
+            }
+            let grace = mailbox_status(State(state.clone()), Path(agent_id.clone())).await.unwrap();
+            assert_eq!(grace.0.state, "GRACE");
+            {
+                let db = state.db.lock().unwrap();
+                db.execute(
+                    "UPDATE mailboxes SET grace_until=?2 WHERE agent_id=?1",
+                    params![agent_id, now_unix() - 1],
+                ).unwrap();
+            }
+            let suspended = mailbox_status(State(state.clone()), Path(agent_id.clone())).await.unwrap();
+            assert_eq!(suspended.0.state, "SUSPENDED");
+        });
     }
 
     #[tokio::test]
