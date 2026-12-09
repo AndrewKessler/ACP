@@ -542,6 +542,41 @@ mod tests {
         (status, value)
     }
 
+    async fn http_ack_mail(
+        app: &Router,
+        agent_id: &str,
+        secret_key: &[u8],
+        message_id: &str,
+        nonce: &str,
+    ) -> StatusCode {
+        use axum::body::Body;
+        use axum::http::Request;
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+
+        let target = format!("/v1/mail/{message_id}/ack");
+        let body_hash = Sha256::digest(b"");
+        let mut fields = Vec::new();
+        http_push_field(&mut fields, b"POST");
+        http_push_field(&mut fields, target.as_bytes());
+        http_push_field(&mut fields, &body_hash);
+        let timestamp = now_unix();
+        let signature = http_sign_action(
+            agent_id, secret_key, b"ACP-MAIL-HTTP-REQUEST\\0v1",
+            timestamp, nonce, &fields,
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri(&target)
+            .header("x-acp-agent-id", agent_id)
+            .header("x-acp-timestamp", timestamp.to_string())
+            .header("x-acp-nonce", nonce)
+            .header("x-acp-signature", signature)
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
     fn test_http_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -956,7 +991,7 @@ mod tests {
         let app = build_app(state.clone());
         let (sender_id, _sender_secret) = http_register_identity(&app).await;
         let (recipient_id, recipient_secret) = http_register_identity(&app).await;
-        let (other_recipient_id, _other_secret) = http_register_identity(&app).await;
+        let (other_recipient_id, other_secret) = http_register_identity(&app).await;
         let now = now_unix();
 
         {
@@ -1025,6 +1060,21 @@ mod tests {
             &app, "GET", "/v1/mail/inbox?limit=1", None,
         ).await;
         assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+        // A valid signature from a different identity cannot be substituted for
+        // the mailbox owner's signature, even when the owner ID is in the header.
+        let (spoof_status, _) = http_get_mail_inbox(
+            &app, &recipient_id, &other_secret, 1, None,
+            "a1112233445566778899aabbccddeeff",
+        ).await;
+        assert_eq!(spoof_status, StatusCode::UNAUTHORIZED);
+
+        // A different mailbox owner cannot ACK a message addressed to this recipient.
+        let cross_agent_ack = http_ack_mail(
+            &app, &other_recipient_id, &other_secret, "inbox-message-1",
+            "a2112233445566778899aabbccddeeff",
+        ).await;
+        assert_eq!(cross_agent_ack, StatusCode::NOT_FOUND);
 
         let first_nonce = "a0112233445566778899aabbccddeeff";
         let (first_status, first) = http_get_mail_inbox(
