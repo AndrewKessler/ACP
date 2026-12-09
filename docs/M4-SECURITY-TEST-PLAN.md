@@ -1,0 +1,78 @@
+# ACP M4 — Security and Interoperability Test Plan
+
+**Status:** In progress  
+**Branch:** `feature/mail-protocol-v0.1`  
+**Scope:** Validate the MAIL relay, mailbox lease lifecycle, one-time prekeys, SDK recovery behaviour and persistence before deployment hardening.
+
+M4 is a proof-of-concept security test programme. Passing these tests does not constitute an independent cryptographic audit, production certification, or a guarantee against endpoint compromise.
+
+## M4A — Lease lifecycle and mailbox policy
+
+- Verify ACTIVE → GRACE → SUSPENDED transitions at exact expiry boundaries.
+- Verify that expired mailboxes cannot publish new prekeys, even if no status request has refreshed the state.
+- Verify that a renewal challenge is bound to its original request ID.
+- Verify challenge expiry, single-use enforcement, replay rejection and renewal from GRACE.
+- Verify that SUSPENDED mailboxes cannot receive new submissions or retrieve inbox messages.
+- Verify that GRACE mailboxes cannot receive new submissions but can retrieve queued messages and renew.
+
+**Initial M4A code changes:** challenge/request-ID binding, prekey-publication lease refresh, and regression tests are committed. Local Rust execution is pending.
+
+## M4B — Authentication, tampering and replay
+
+- Reject missing, malformed, stale and future-dated authentication headers.
+- Reject reused request nonces.
+- Reject signatures made over altered HTTP method, path, query, body hash or action fields.
+- Reject envelope signatures after any signed field is changed.
+- Reject cross-agent ACK, inbox access and prekey-claim attempts.
+- Verify strict envelope parsing and rejection of unknown fields.
+- Verify message-ID conflict behaviour for different signed content.
+
+## M4C — Prekey and message invariants
+
+- Verify a prekey can be claimed only once.
+- Verify a claim is bound to one sender, recipient, prekey and accepted message.
+- Verify claim retries with the same request ID are idempotent.
+- Verify expired claims burn their prekeys and cannot be reused.
+- Verify exhausted prekey pools fail closed; no static-key fallback.
+- Verify batch publication is atomic when one item is invalid or duplicated.
+- Exercise concurrent claims using independent database connections, not only the current in-process mutex.
+- Verify TTL is capped by sender request, recipient policy, relay maximum and remaining lease.
+
+## M4D — Delivery, ACK, retry and crash recovery
+
+- Interrupt sender submission before and after relay acceptance; retry the exact persisted envelope.
+- Verify byte-identical retry returns the original receipt.
+- Verify a conflicting message ID is rejected.
+- Interrupt recipient processing before durable local commit, after commit, after prekey deletion and before/after ACK.
+- Verify duplicate delivery never decrypts with an already-consumed prekey or redelivers plaintext.
+- Verify ACK is recipient-authenticated and idempotent.
+- Verify expired and ACKed messages become tombstones and are not redelivered.
+- Restart the relay and verify messages, claims, ACK state and tombstones persist.
+
+## M4E — End-to-end and interoperability
+
+- Run two independent identities through real ML-KEM-768, HKDF-SHA384, AES-256-GCM and ML-DSA-65.
+- Verify tampered ciphertext fails AEAD authentication.
+- Verify wrong recipient, prekey, claim, message ID or KDF context cannot decrypt.
+- Verify Rust/Python known-answer and interoperation vectors.
+- Verify SDK outbox retry and recipient deduplication against a live relay.
+
+## M4F — Resource-abuse review
+
+The current PoC enforces structural bounds such as envelope size, inbox page size, prekey batch size, lease duration and TTL. Before public deployment, define and enforce explicit per-agent and per-relay quotas, rate limits, connection/body limits, database growth limits, and cleanup/retention policy. These are not yet a complete production abuse-control system.
+
+## Acceptance criteria
+
+1. Rust and Python test suites pass from a clean pull.
+2. Live two-agent roundtrip and duplicate-receive tests pass.
+3. The relay restart and fault-injection tests pass without loss or duplicate delivery beyond the documented at-least-once model.
+4. Every discovered failure is either fixed and regression-tested or explicitly recorded as a deployment blocker.
+5. Deployment hardening is completed separately before exposing the relay to the public internet.
+
+## Known limitations to retain in all security claims
+
+- The PoC has not undergone an independent cryptographic or application security audit.
+- The relay currently uses SQLite behind a single in-process mutex; multi-process and multi-instance concurrency are not established.
+- The SDK's local mail database stores plaintext messages and deduplication records without encryption at rest.
+- Filesystem deletion and Python secret erasure are best-effort, not guaranteed physical erasure.
+- Public deployment requires HTTPS/TLS termination, hardened host configuration, backups, monitoring and explicit resource-abuse controls.
