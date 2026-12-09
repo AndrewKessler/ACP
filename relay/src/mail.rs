@@ -1356,7 +1356,7 @@ mod tests {
         let register = signed_register_input(
             &agent_id, &secret_key, "a1112233445566778899aabbccddeeff", now_unix(),
         );
-        register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+        let _ = register_mailbox(State(state.clone()), Json(register)).await.unwrap();
 
         let original_request_id = "original-renewal-request";
         let challenge_nonce = "a2112233445566778899aabbccddeeff";
@@ -1445,7 +1445,7 @@ mod tests {
         let register = signed_register_input(
             &agent_id, &secret_key, "c1112233445566778899aabbccddeeff", now_unix(),
         );
-        register_mailbox(State(state.clone()), Json(register)).await.unwrap();
+        let _ = register_mailbox(State(state.clone()), Json(register)).await.unwrap();
 
         let now = now_unix();
         {
@@ -1759,6 +1759,50 @@ mod tests {
         ).unwrap();
         assert_eq!(claimed_count, 1);
         assert_eq!(claim_count, 1);
+    }
+
+    #[test]
+    fn action_authentication_rejects_tampered_context_and_stale_timestamp() {
+        let db = test_mail_db();
+        let (agent_id, secret_key) = test_registered_identity(&db);
+        let domain = b"ACP-MAIL-SECURITY-TEST\\0v1";
+        let fields = b"bound-request-fields";
+        let timestamp = now_unix();
+        let nonce = "d0112233445566778899aabbccddeeff";
+        let signature = sign_test_action(
+            &agent_id, &secret_key, domain, timestamp, nonce, fields,
+        );
+
+        let wrong_domain = verify_action(
+            &db, &agent_id, timestamp, nonce, &signature,
+            b"ACP-MAIL-OTHER\\0v1", fields,
+        ).unwrap_err();
+        assert_eq!(wrong_domain.0, StatusCode::UNAUTHORIZED);
+
+        let wrong_fields = verify_action(
+            &db, &agent_id, timestamp, nonce, &signature, domain, b"altered-fields",
+        ).unwrap_err();
+        assert_eq!(wrong_fields.0, StatusCode::UNAUTHORIZED);
+
+        let wrong_timestamp = verify_action(
+            &db, &agent_id, timestamp + 1, nonce, &signature, domain, fields,
+        ).unwrap_err();
+        assert_eq!(wrong_timestamp.0, StatusCode::UNAUTHORIZED);
+
+        let stale_timestamp = timestamp - AUTH_WINDOW_SECONDS - 1;
+        let stale_nonce = "d1112233445566778899aabbccddeeff";
+        let stale_signature = sign_test_action(
+            &agent_id, &secret_key, domain, stale_timestamp, stale_nonce, fields,
+        );
+        let stale = verify_action(
+            &db, &agent_id, stale_timestamp, stale_nonce, &stale_signature, domain, fields,
+        ).unwrap_err();
+        assert_eq!(stale.0, StatusCode::UNAUTHORIZED);
+
+        // Failed authentication attempts must not consume a nonce.
+        verify_action(
+            &db, &agent_id, timestamp, nonce, &signature, domain, fields,
+        ).unwrap();
     }
 
     #[test]
