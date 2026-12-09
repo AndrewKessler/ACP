@@ -564,7 +564,7 @@ mod tests {
         http_push_field(&mut fields, &body_hash);
         let timestamp = now_unix();
         let signature = http_sign_action(
-            agent_id, secret_key, b"ACP-MAIL-HTTP-REQUEST\\0v1",
+            agent_id, secret_key, b"ACP-MAIL-HTTP-REQUEST\0v1",
             timestamp, nonce, &fields,
         );
         let request = Request::builder()
