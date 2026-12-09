@@ -13,6 +13,7 @@ from acp.mail import (
     SUITE_ID,
     derive_mail_key,
     envelope_fingerprint,
+    envelope_signed_bytes,
     mail_kdf_context,
     prekey_signed_bytes,
     signed_action_bytes,
@@ -227,7 +228,7 @@ async def test_receive_recovers_duplicate_after_plaintext_commit_without_redeliv
     envelope["signature"] = identity.sign_message(
         bob_document["algorithm"],
         bob_secret,
-        __import__("acp.mail", fromlist=["envelope_signed_bytes"]).envelope_signed_bytes(envelope),
+        envelope_signed_bytes(envelope),
     ).hex()
     fingerprint = envelope_fingerprint(envelope)
     plaintext = b"already committed before simulated crash"
