@@ -1989,13 +1989,19 @@ mod tests {
 
         let (_, headers1) = invoke("a1112233445566778899aabbccddeeff");
         let first = ack_mail(
-            State(state.clone()), Path("ack-message-1".into()), headers1,
+            State(state.clone()),
+            OriginalUri("/v1/mail/ack-message-1/ack".parse().unwrap()),
+            Path("ack-message-1".into()),
+            headers1,
         ).await.unwrap();
         let first_acked_at = first.0.acked_at;
 
         let (_, headers2) = invoke("b1112233445566778899aabbccddeeff");
         let second = ack_mail(
-            State(state.clone()), Path("ack-message-1".into()), headers2,
+            State(state.clone()),
+            OriginalUri("/v1/mail/ack-message-1/ack".parse().unwrap()),
+            Path("ack-message-1".into()),
+            headers2,
         ).await.unwrap();
         assert_eq!(second.0.acked_at, first_acked_at);
 
