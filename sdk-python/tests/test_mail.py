@@ -50,11 +50,24 @@ def test_mlkem_hkdf_aes_gcm_round_trip_and_context_binding():
     ciphertext = AESGCM(sender_key).encrypt(nonce, b"hello over ACP MAIL", aad)
     assert AESGCM(recipient_key).decrypt(nonce, ciphertext, aad) == b"hello over ACP MAIL"
 
-    changed_context = _context(message_id="different-message")
-    changed_key = derive_mail_key(recipient_secret, changed_context)
-    changed_aad = b"ACP-MAIL-AEAD\x00v1" + changed_context
+    for field, value in (
+        ("suite_id", "other-suite"),
+        ("message_id", "different-message"),
+        ("sender_agent_id", "other-sender"),
+        ("recipient_agent_id", "other-recipient"),
+        ("recipient_prekey_id", "other-prekey"),
+        ("prekey_claim_id", "other-claim"),
+    ):
+        changed_context = _context(**{field: value})
+        changed_key = derive_mail_key(recipient_secret, changed_context)
+        changed_aad = b"ACP-MAIL-AEAD\\x00v1" + changed_context
+        with pytest.raises(InvalidTag):
+            AESGCM(changed_key).decrypt(nonce, ciphertext, changed_aad)
+
+    tampered_ciphertext = bytearray(ciphertext)
+    tampered_ciphertext[-1] ^= 0x01
     with pytest.raises(InvalidTag):
-        AESGCM(changed_key).decrypt(nonce, ciphertext, changed_aad)
+        AESGCM(recipient_key).decrypt(nonce, bytes(tampered_ciphertext), aad)
 
 
 def test_hkdf_sha384_v1_known_answer_vector():
@@ -180,6 +193,9 @@ async def test_outbox_retry_preserves_pending_envelope_until_receipt(tmp_path, m
         ).fetchone()
     assert pending == (None,)
 
+    # Recreate the client object to model an SDK process restart. The
+    # persisted outbox must be sufficient to retry the exact original envelope.
+    agent = MailAgent(http, "Alice", "correct horse battery")
     recovered = await agent.retry_outbox()
     assert recovered == [receipt]
     assert attempts == 2
@@ -245,6 +261,9 @@ async def test_receive_recovers_duplicate_after_plaintext_commit_without_redeliv
                 1_700_000_001, plaintext, fingerprint,
             ),
         )
+
+    # Reopen the local store with a fresh client object to model process restart.
+    agent = MailAgent(http, "Alice", "correct horse battery")
 
     async def inbox_page(limit, cursor):
         assert cursor is None
