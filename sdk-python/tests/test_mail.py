@@ -60,7 +60,7 @@ def test_mlkem_hkdf_aes_gcm_round_trip_and_context_binding():
     ):
         changed_context = _context(**{field: value})
         changed_key = derive_mail_key(recipient_secret, changed_context)
-        changed_aad = b"ACP-MAIL-AEAD\\x00v1" + changed_context
+        changed_aad = b"ACP-MAIL-AEAD\x00v1" + changed_context
         with pytest.raises(InvalidTag):
             AESGCM(changed_key).decrypt(nonce, ciphertext, changed_aad)
 
