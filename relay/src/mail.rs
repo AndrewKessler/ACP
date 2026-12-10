@@ -27,6 +27,9 @@ const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
 const AES_256_GCM_NONCE_BYTES: usize = 12;
 const MAX_MAIL_CIPHERTEXT_BYTES: usize = 256 * 1024;
 const TOMBSTONE_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+const CLAIM_IDEMPOTENCY_RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+const LEASE_CHALLENGE_RETENTION_SECONDS: i64 = 60 * 60;
+const PREKEY_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
 const AGENT_RATE_WINDOW_SECONDS: i64 = 60;
 const MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW: i64 = 300;
 
@@ -532,6 +535,7 @@ async fn claim_prekey(
     }
 
     let now = now_unix();
+    cleanup_mail(&mut db, now)?;
     refresh_mailbox_state(&db, &recipient_agent_id, now)?;
     let recipient_state: String = db.query_row(
         "SELECT state FROM mailboxes WHERE agent_id = ?1", params![recipient_agent_id], |row| row.get(0),
@@ -1170,6 +1174,66 @@ async fn ack_mail(
 fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String)> {
     let tx = db.transaction()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Authentication nonces are replay barriers only for their signed-action
+    // validity window. Expired rows can be removed without weakening replay checks.
+    tx.execute(
+        "DELETE FROM mail_auth_nonces WHERE expires_at <= ?1",
+        params![now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Retain expired challenge request IDs for a short retry/diagnostic grace period.
+    tx.execute(
+        "DELETE FROM mail_lease_challenges WHERE expires_at <= ?1",
+        params![now - LEASE_CHALLENGE_RETENTION_SECONDS],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Expired, unbound claims burn their one-time prekeys. Keep claim rows for
+    // the idempotency window, including claims bound to delivered mail.
+    tx.execute(
+        "UPDATE mail_prekeys SET state = 'EXPIRED'
+         WHERE state = 'CLAIMED' AND prekey_id IN (
+             SELECT prekey_id FROM mail_claims
+             WHERE message_id IS NULL AND expires_at <= ?1
+         )",
+        params![now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.execute(
+        "UPDATE mail_prekeys SET state = 'EXPIRED'
+         WHERE state = 'AVAILABLE' AND expires_at IS NOT NULL AND expires_at <= ?1",
+        params![now],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // A live message protects its claim from deletion regardless of age.
+    tx.execute(
+        "DELETE FROM mail_claims
+         WHERE expires_at <= ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM mail_messages WHERE mail_messages.claim_id = mail_claims.claim_id
+           )",
+        params![now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Remove old terminal prekeys only after claim/message references are gone.
+    tx.execute(
+        "DELETE FROM mail_prekeys
+         WHERE state IN ('CONSUMED','EXPIRED','REVOKED')
+           AND created_at <= ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM mail_claims WHERE mail_claims.prekey_id = mail_prekeys.prekey_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM mail_messages WHERE mail_messages.prekey_id = mail_prekeys.prekey_id
+           )",
+        params![now - PREKEY_RETENTION_SECONDS],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // One rate-limit row is stored per identity; stale windows can be discarded.
+    tx.execute(
+        "DELETE FROM mail_agent_rate_limits WHERE window_start < ?1",
+        params![now - AGENT_RATE_WINDOW_SECONDS],
+    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
     tx.execute(
         "INSERT OR IGNORE INTO mail_message_tombstones
          (message_id, sender_agent_id, recipient_agent_id, envelope_hash,
@@ -1191,6 +1255,11 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
     ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(())
+}
+
+/// Run the bounded retention sweep once when the relay opens its database.
+pub(crate) fn cleanup_on_startup(db: &mut Connection) -> Result<(), String> {
+    cleanup_mail(db, now_unix()).map_err(|(status, message)| format!("{status}: {message}"))
 }
 
 pub fn schema_sql() -> &'static str {
@@ -1259,6 +1328,10 @@ pub fn schema_sql() -> &'static str {
      );
      CREATE INDEX IF NOT EXISTS idx_mail_messages_inbox
          ON mail_messages(recipient_agent_id, acked_at, expires_at, accepted_at);
+     CREATE INDEX IF NOT EXISTS idx_mail_auth_nonces_expiry ON mail_auth_nonces(expires_at);
+     CREATE INDEX IF NOT EXISTS idx_mail_lease_challenges_expiry ON mail_lease_challenges(expires_at);
+     CREATE INDEX IF NOT EXISTS idx_mail_claims_expiry ON mail_claims(expires_at);
+     CREATE INDEX IF NOT EXISTS idx_mail_prekeys_terminal_retention ON mail_prekeys(state, created_at);
      CREATE TABLE IF NOT EXISTS mail_message_tombstones (
          message_id TEXT PRIMARY KEY,
          sender_agent_id TEXT NOT NULL REFERENCES identities(agent_id),
