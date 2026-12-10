@@ -861,6 +861,21 @@ fn envelope_hash(signed_bytes: &[u8], signature: &[u8]) -> String {
     hex::encode(hash.finalize())
 }
 
+fn effective_mail_ttl(
+    requested_ttl_seconds: i64,
+    recipient_max_ttl_seconds: i64,
+    lease_remaining_seconds: i64,
+) -> Result<i64, (StatusCode, String)> {
+    let effective = requested_ttl_seconds
+        .min(recipient_max_ttl_seconds)
+        .min(MAX_TTL_SECONDS)
+        .min(lease_remaining_seconds);
+    if effective <= 0 {
+        return Err((StatusCode::CONFLICT, "recipient mailbox has no remaining lease".into()));
+    }
+    Ok(effective)
+}
+
 async fn submit_mail(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
@@ -990,13 +1005,11 @@ async fn submit_mail(
         return Err((StatusCode::CONFLICT, "PREKEY_CLAIM_UNAVAILABLE".into()));
     }
 
-    let effective_ttl = input.requested_ttl_seconds
-        .min(recipient_max_ttl)
-        .min(MAX_TTL_SECONDS)
-        .min(lease_remaining);
-    if effective_ttl <= 0 {
-        return Err((StatusCode::CONFLICT, "recipient mailbox has no remaining lease".into()));
-    }
+    let effective_ttl = effective_mail_ttl(
+        input.requested_ttl_seconds,
+        recipient_max_ttl,
+        lease_remaining,
+    )?;
     let accepted_at = now;
     let expires_at = accepted_at + effective_ttl;
     let envelope_json = serde_json::to_string(&input)
@@ -1860,6 +1873,255 @@ mod tests {
         ).unwrap();
         assert_eq!(claimed_count, 1);
         assert_eq!(claim_count, 1);
+    }
+
+    #[test]
+    fn effective_mail_ttl_obeys_all_policy_caps() {
+        assert_eq!(effective_mail_ttl(500, 300, 400).unwrap(), 300);
+        assert_eq!(effective_mail_ttl(500, 700, 250).unwrap(), 250);
+        assert_eq!(effective_mail_ttl(900_000, 900_000, 900_000).unwrap(), MAX_TTL_SECONDS);
+        assert_eq!(effective_mail_ttl(60, 60, 0).unwrap_err().0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn prekey_batch_publication_is_atomic_on_duplicate_existing_id() {
+        use ml_kem::{kem::Kem, KeyExport, MlKem768};
+
+        let db = test_mail_db();
+        let (recipient_id, recipient_secret) = test_registered_identity(&db);
+        let now = now_unix();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+             VALUES (?1, 'ACTIVE', ?2, ?3, 604800, ?4, ?4)",
+            params![recipient_id, now + 3600, now + 3600 + GRACE_SECONDS, now],
+        ).unwrap();
+
+        let make_prekey = |prekey_id: &str| {
+            let (_decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+            let mut item = PrekeyInput {
+                prekey_id: prekey_id.into(),
+                suite_id: "ml-kem-768-hkdf-sha384-aes256gcm-v1".into(),
+                public_key: hex::encode(encapsulation_key.to_bytes().as_slice()),
+                created_at: now,
+                expires_at: None,
+                signature: String::new(),
+            };
+            let signed = prekey_signed_bytes(&recipient_id, &item).unwrap();
+            item.signature = hex::encode(
+                crypto::SignatureProvider::sign(
+                    &crypto::Ed25519Provider, &recipient_secret, &signed,
+                ).unwrap(),
+            );
+            item
+        };
+
+        let first = make_prekey("atomic-new-prekey");
+        let duplicate = make_prekey("atomic-existing-prekey");
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id, agent_id, suite_id, public_key, created_at, expires_at, signature, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'AVAILABLE')",
+            params![duplicate.prekey_id, recipient_id, duplicate.suite_id,
+                duplicate.public_key, duplicate.created_at, duplicate.expires_at, duplicate.signature],
+        ).unwrap();
+
+        let mut batch_bytes = Vec::new();
+        for item in [&first, &duplicate] {
+            let signed = prekey_signed_bytes(&recipient_id, item).unwrap();
+            push_field(&mut batch_bytes, &signed);
+            push_field(&mut batch_bytes, &hex::decode(&item.signature).unwrap());
+        }
+        let nonce = "a1112233445566778899aabbccddeeff";
+        let timestamp = now_unix();
+        let action_signature = sign_test_action(
+            &recipient_id, &recipient_secret, b"ACP-MAIL-PREKEY-BATCH\0v1",
+            timestamp, nonce, &batch_bytes,
+        );
+        let state = AppState { db: std::sync::Arc::new(std::sync::Mutex::new(db)) };
+        let result = publish_prekeys(
+            State(state.clone()),
+            Path(recipient_id.clone()),
+            Json(PublishPrekeysRequest {
+                agent_id: recipient_id.clone(),
+                timestamp,
+                nonce: nonce.into(),
+                signature: action_signature,
+                prekeys: vec![first.clone(), duplicate.clone()],
+            }),
+        ).await.unwrap_err();
+
+        assert_eq!(result.0, StatusCode::CONFLICT);
+        let db = state.db.lock().unwrap();
+        let new_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_prekeys WHERE prekey_id = ?1",
+            params![first.prekey_id], |row| row.get(0),
+        ).unwrap();
+        let existing_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_prekeys WHERE prekey_id = ?1",
+            params![duplicate.prekey_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(new_count, 0, "the earlier valid item must roll back with the batch");
+        assert_eq!(existing_count, 1, "the pre-existing item must remain unchanged");
+    }
+
+    #[test]
+    fn independent_sqlite_connections_cannot_claim_the_same_prekey() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        use std::time::Duration;
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "acp-independent-claim-{}-{unique}.sqlite3", std::process::id()
+        ));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE identities (
+                 agent_id TEXT PRIMARY KEY, algorithm TEXT NOT NULL,
+                 public_key TEXT NOT NULL, created_at INTEGER NOT NULL
+             );"
+        ).unwrap();
+        db.execute_batch(schema_sql()).unwrap();
+        db.execute(
+            "INSERT INTO identities VALUES ('recipient', 'ed25519', '00', 1)", [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO identities VALUES ('sender-a', 'ed25519', '00', 1)", [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO identities VALUES ('sender-b', 'ed25519', '00', 1)", [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id,state,lease_expires_at,grace_until,max_ttl_seconds,created_at,updated_at)
+             VALUES ('recipient','ACTIVE',9999999999,9999999999,604800,1,1)", [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id,agent_id,suite_id,public_key,created_at,signature,state)
+             VALUES ('one-prekey','recipient','suite','00',1,'00','AVAILABLE')", [],
+        ).unwrap();
+        drop(db);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut workers = Vec::new();
+        for (sender, claim_id, request_id) in [
+            ("sender-a", "claim-a", "request-a"),
+            ("sender-b", "claim-b", "request-b"),
+        ] {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            workers.push(thread::spawn(move || {
+                let mut connection = Connection::open(path).unwrap();
+                connection.busy_timeout(Duration::from_secs(5)).unwrap();
+                connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+                barrier.wait();
+                let tx = connection.transaction_with_behavior(
+                    rusqlite::TransactionBehavior::Immediate,
+                ).unwrap();
+                let changed = tx.execute(
+                    "UPDATE mail_prekeys SET state='CLAIMED'
+                     WHERE prekey_id='one-prekey' AND state='AVAILABLE'",
+                    [],
+                ).unwrap();
+                if changed == 1 {
+                    tx.execute(
+                        "INSERT INTO mail_claims
+                         (claim_id,prekey_id,sender_agent_id,request_id,claimed_at,expires_at,message_id)
+                         VALUES (?1,'one-prekey',?2,?3,10,310,NULL)",
+                        params![claim_id, sender, request_id],
+                    ).unwrap();
+                }
+                tx.commit().unwrap();
+                changed == 1
+            }));
+        }
+        let successes = workers.into_iter().filter(|worker| worker.join().unwrap()).count();
+        assert_eq!(successes, 1, "separate connections must serialize the one-time claim");
+        let db = Connection::open(&path).unwrap();
+        let claims: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_claims WHERE prekey_id='one-prekey'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(claims, 1);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn acknowledged_mail_tombstone_survives_database_reopen() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "acp-mail-restart-{}-{unique}.sqlite3", std::process::id()
+        ));
+        let mut db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE identities (
+                 agent_id TEXT PRIMARY KEY, algorithm TEXT NOT NULL,
+                 public_key TEXT NOT NULL, created_at INTEGER NOT NULL
+             );"
+        ).unwrap();
+        db.execute_batch(schema_sql()).unwrap();
+        db.execute("INSERT INTO identities VALUES ('sender','ed25519','00',1)", []).unwrap();
+        db.execute("INSERT INTO identities VALUES ('recipient','ed25519','00',1)", []).unwrap();
+        let now = now_unix();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id,state,lease_expires_at,grace_until,max_ttl_seconds,created_at,updated_at)
+             VALUES ('recipient','ACTIVE',?1,?2,604800,?3,?3)",
+            params![now + 3600, now + 3600 + GRACE_SECONDS, now],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id,agent_id,suite_id,public_key,created_at,signature,state)
+             VALUES ('restart-prekey','recipient','suite','00',?1,'00','CONSUMED')",
+            params![now],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_claims
+             (claim_id,prekey_id,sender_agent_id,request_id,claimed_at,expires_at,message_id)
+             VALUES ('restart-claim','restart-prekey','sender','restart-request',?1,?2,'restart-message')",
+            params![now, now + CLAIM_SECONDS],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_messages
+             (message_id,sender_agent_id,recipient_agent_id,prekey_id,claim_id,
+              envelope_json,envelope_hash,accepted_at,expires_at,acked_at)
+             VALUES ('restart-message','sender','recipient','restart-prekey','restart-claim',
+              '{}','restart-hash',?1,?2,?3)",
+            params![now - 10, now + 3600, now],
+        ).unwrap();
+        cleanup_mail(&mut db, now).unwrap();
+        drop(db);
+
+        let reopened = Connection::open(&path).unwrap();
+        let live: i64 = reopened.query_row(
+            "SELECT COUNT(*) FROM mail_messages WHERE message_id='restart-message'",
+            [], |row| row.get(0),
+        ).unwrap();
+        let tombstone: (String, Option<i64>) = reopened.query_row(
+            "SELECT reason,acked_at FROM mail_message_tombstones WHERE message_id='restart-message'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let claim_count: i64 = reopened.query_row(
+            "SELECT COUNT(*) FROM mail_claims WHERE claim_id='restart-claim'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(live, 0);
+        assert_eq!(tombstone.0, "ACKED");
+        assert_eq!(tombstone.1, Some(now));
+        assert_eq!(claim_count, 1);
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[test]
