@@ -50,7 +50,7 @@ M4 is a proof-of-concept security test programme. Passing these tests does not c
 - Verify ACK is recipient-authenticated and idempotent.
 - Verify expired and ACKed messages become tombstones and are not redelivered.
 - Restart the relay and verify messages, claims, ACK state and tombstones persist. A file-backed database reopen test now verifies ACK tombstone and claim persistence.
-- SDK outbox retry and recipient duplicate-recovery tests now recreate the `MailAgent` against the same local store to model a client process restart. Actual relay process-kill fault injection remains outstanding.
+- SDK outbox retry and recipient duplicate-recovery tests recreate the `MailAgent` against the same local store to model a client process restart. A live integration test now launches the relay as a child process, sends a pending message, terminates and restarts the relay against the same isolated SQLite file, verifies delivery and ACK, then restarts again to verify tombstone-backed ACK idempotency and no redelivery. This new process-kill test has been added but still requires execution on the developer machine.
 
 ## M4E — End-to-end and interoperability
 
