@@ -2302,6 +2302,121 @@ mod tests {
         assert_ne!(prekey_signed_bytes("agent", &a).unwrap(), prekey_signed_bytes("agent", &b).unwrap());
     }
 
+    #[test]
+    fn retention_cleanup_prunes_expired_state_without_breaking_live_delivery() {
+        let db = test_mail_db();
+        db.execute("INSERT INTO identities VALUES ('owner','ed25519','00',1)", []).unwrap();
+        db.execute("INSERT INTO identities VALUES ('sender','ed25519','00',1)", []).unwrap();
+        let now = 2_000_000_000_i64;
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id,state,lease_expires_at,grace_until,max_ttl_seconds,created_at,updated_at)
+             VALUES ('owner','ACTIVE',?1,?2,604800,1,1)",
+            params![now + 100_000, now + 100_000 + GRACE_SECONDS],
+        ).unwrap();
+
+        db.execute(
+            "INSERT INTO mail_auth_nonces VALUES ('owner','expired-nonce',?1)",
+            params![now - 1],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_auth_nonces VALUES ('owner','fresh-nonce',?1)",
+            params![now + 1],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_agent_rate_limits VALUES ('owner',?1,7)",
+            params![now - AGENT_RATE_WINDOW_SECONDS - 1],
+        ).unwrap();
+
+        db.execute(
+            "INSERT INTO mail_lease_challenges
+             (challenge_id,agent_id,request_id,challenge,expires_at,used)
+             VALUES ('old-challenge','owner','old-request','secret',?1,1)",
+            params![now - LEASE_CHALLENGE_RETENTION_SECONDS - 1],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_lease_challenges
+             (challenge_id,agent_id,request_id,challenge,expires_at,used)
+             VALUES ('recent-challenge','owner','recent-request','secret',?1,1)",
+            params![now - 1],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_lease_challenges
+             (challenge_id,agent_id,request_id,challenge,expires_at,used)
+             VALUES ('live-challenge','owner','live-request','secret',?1,0)",
+            params![now + 60],
+        ).unwrap();
+
+        // An old expired claim with no message can be removed, followed by its
+        // terminal prekey. A recent claim remains for retry idempotency.
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id,agent_id,suite_id,public_key,created_at,signature,state)
+             VALUES ('prunable-prekey','owner','suite','00',?1,'00','CLAIMED')",
+            params![now - PREKEY_RETENTION_SECONDS - 1],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_claims
+             (claim_id,prekey_id,sender_agent_id,request_id,claimed_at,expires_at,message_id)
+             VALUES ('prunable-claim','prunable-prekey','sender','prunable-request',?1,?2,NULL)",
+            params![now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS - 100, now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS - 1],
+        ).unwrap();
+
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id,agent_id,suite_id,public_key,created_at,signature,state)
+             VALUES ('recent-prekey','owner','suite','00',?1,'00','EXPIRED')",
+            params![now - PREKEY_RETENTION_SECONDS + 1],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_claims
+             (claim_id,prekey_id,sender_agent_id,request_id,claimed_at,expires_at,message_id)
+             VALUES ('recent-claim','recent-prekey','sender','recent-claim-request',?1,?2,NULL)",
+            params![now - 100, now - 1],
+        ).unwrap();
+
+        // Even very old claim/prekey rows must remain while a live message has
+        // foreign-key references to them.
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id,agent_id,suite_id,public_key,created_at,signature,state)
+             VALUES ('live-message-prekey','owner','suite','00',?1,'00','CONSUMED')",
+            params![now - PREKEY_RETENTION_SECONDS - 10],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_claims
+             (claim_id,prekey_id,sender_agent_id,request_id,claimed_at,expires_at,message_id)
+             VALUES ('live-message-claim','live-message-prekey','sender','live-message-request',?1,?2,'live-message')",
+            params![now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS - 100, now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS - 1],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_messages
+             (message_id,sender_agent_id,recipient_agent_id,prekey_id,claim_id,
+              envelope_json,envelope_hash,accepted_at,expires_at,acked_at)
+             VALUES ('live-message','sender','owner','live-message-prekey','live-message-claim',
+              '{}','live-hash',?1,?2,NULL)",
+            params![now - 100, now + 3600],
+        ).unwrap();
+
+        let mut db = db;
+        cleanup_mail(&mut db, now).unwrap();
+
+        let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM mail_auth_nonces WHERE nonce='expired-nonce'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_auth_nonces WHERE nonce='fresh-nonce'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_agent_rate_limits"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_lease_challenges WHERE challenge_id='old-challenge'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_lease_challenges WHERE challenge_id='recent-challenge'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_lease_challenges WHERE challenge_id='live-challenge'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_claims WHERE claim_id='prunable-claim'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_prekeys WHERE prekey_id='prunable-prekey'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_claims WHERE claim_id='recent-claim'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_prekeys WHERE prekey_id='recent-prekey'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_claims WHERE claim_id='live-message-claim'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_prekeys WHERE prekey_id='live-message-prekey'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM mail_messages WHERE message_id='live-message'"), 1);
+    }
+
     fn test_mail_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
