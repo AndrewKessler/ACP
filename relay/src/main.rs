@@ -365,7 +365,8 @@ fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
          {}",
         mail::schema_sql()
     ))?;
-    mail::cleanup_on_startup(&mut db).map_err(std::io::Error::other)?;
+    mail::cleanup_on_startup(&mut db)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     Ok(db)
 }
 
