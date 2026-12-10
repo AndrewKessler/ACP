@@ -344,6 +344,7 @@ fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
     println!("ACP SQLite database: {}", db_path.display());
     db.execute_batch(&format!(
         "PRAGMA journal_mode=WAL;
+         PRAGMA foreign_keys=ON;
          CREATE TABLE IF NOT EXISTS identities (
              agent_id TEXT PRIMARY KEY,
              algorithm TEXT NOT NULL,
