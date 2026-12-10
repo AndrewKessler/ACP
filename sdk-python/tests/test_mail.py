@@ -1,5 +1,9 @@
+import asyncio
 import json
 import os
+from pathlib import Path
+import subprocess
+import time
 
 import httpx
 import pytest
@@ -299,6 +303,138 @@ async def test_receive_recovers_duplicate_after_plaintext_commit_without_redeliv
     assert row[1] is not None
     assert not agent._prekey_path(envelope["recipient_prekey_id"]).exists()
     await http.aclose()
+
+@pytest.mark.anyio
+async def test_live_relay_process_restart_preserves_pending_delivery_and_ack(
+    tmp_path, monkeypatch
+):
+    if os.environ.get("ACP_MAIL_INTEGRATION") != "1":
+        pytest.skip("set ACP_MAIL_INTEGRATION=1 to run relay process-restart integration")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    default_binary = repo_root / "relay" / "target" / "debug" / (
+        "acp-relay.exe" if os.name == "nt" else "acp-relay"
+    )
+    binary = Path(os.environ.get("ACP_RELAY_BINARY", str(default_binary)))
+    if not binary.is_file():
+        pytest.fail(
+            f"relay binary not found at {binary}; build it with "
+            "'cargo build --manifest-path relay/Cargo.toml'"
+        )
+
+    database_path = tmp_path / "relay-restart.sqlite3"
+    relay_env = os.environ.copy()
+    relay_env["ACP_DATABASE_PATH"] = str(database_path)
+    relay_url = os.environ.get("ACP_MAIL_RELAY_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("ACP_HOME", str(tmp_path / "agents"))
+
+    def start_relay():
+        process = subprocess.Popen(
+            [str(binary)],
+            cwd=repo_root,
+            env=relay_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+        return process
+
+    def stop_relay(process):
+        if process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+
+    async def wait_until_ready(process):
+        async with httpx.AsyncClient(base_url=relay_url, timeout=1.0) as probe:
+            for _ in range(100):
+                if process.poll() is not None:
+                    pytest.fail(f"relay exited during startup with code {process.returncode}")
+                try:
+                    response = await probe.get("/health")
+                    if response.status_code == 200:
+                        return
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.1)
+        pytest.fail("relay did not become healthy within 10 seconds")
+
+    alice_passphrase = "Alice process restart integration passphrase"
+    bob_passphrase = "Bob process restart integration passphrase"
+    alice = identity.create_identity("AliceRestart", "ed25519", alice_passphrase)
+    bob = identity.create_identity("BobRestart", "ed25519", bob_passphrase)
+    plaintext = b"Pending MAIL delivery survives a real relay process restart."
+
+    process = start_relay()
+    alice_http = None
+    bob_http = None
+    try:
+        await wait_until_ready(process)
+        alice_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+        bob_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+        alice_agent = MailAgent(alice_http, "AliceRestart", alice_passphrase)
+        bob_agent = MailAgent(bob_http, "BobRestart", bob_passphrase)
+
+        await alice_agent.ensure_mailbox()
+        await bob_agent.ensure_mailbox()
+        published = await bob_agent.publish_prekeys(count=2)
+        assert published["published"] >= 1
+        receipt = await alice_agent.send(bob["agent_id"], plaintext.decode("utf-8"))
+        message_id = receipt["message_id"]
+        assert message_id
+
+        # Stop the actual relay process while the message is still pending.
+        await alice_http.aclose()
+        await bob_http.aclose()
+        alice_http = bob_http = None
+        stop_relay(process)
+
+        # Reopen the same file-backed database in a new relay process.
+        process = start_relay()
+        await wait_until_ready(process)
+        alice_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+        bob_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+        alice_agent = MailAgent(alice_http, "AliceRestart", alice_passphrase)
+        bob_agent = MailAgent(bob_http, "BobRestart", bob_passphrase)
+
+        received = await bob_agent.receive()
+        assert len(received) == 1
+        assert received[0].message_id == message_id
+        assert received[0].sender_agent_id == alice["agent_id"]
+        assert received[0].plaintext == plaintext
+
+        # ACK the message, then restart once more and verify the tombstone
+        # still makes ACK idempotent while inbox delivery remains suppressed.
+        await alice_http.aclose()
+        await bob_http.aclose()
+        alice_http = bob_http = None
+        stop_relay(process)
+
+        process = start_relay()
+        await wait_until_ready(process)
+        alice_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+        bob_http = httpx.AsyncClient(base_url=relay_url, timeout=30.0)
+        alice_agent = MailAgent(alice_http, "AliceRestart", alice_passphrase)
+        bob_agent = MailAgent(bob_http, "BobRestart", bob_passphrase)
+
+        ack_receipt = await bob_agent._ack(message_id)
+        assert ack_receipt["message_id"] == message_id
+        assert await bob_agent.receive() == []
+        history = bob_agent.messages()
+        assert len(history) == 1
+        assert history[0].message_id == message_id
+        assert history[0].plaintext == plaintext
+        assert await alice_agent.retry_outbox() == []
+    finally:
+        if alice_http is not None:
+            await alice_http.aclose()
+        if bob_http is not None:
+            await bob_http.aclose()
+        stop_relay(process)
+
 
 @pytest.mark.parametrize("signature_algorithm", ["ed25519", "ml-dsa-65"])
 @pytest.mark.anyio
