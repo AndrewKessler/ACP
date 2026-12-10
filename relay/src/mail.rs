@@ -2039,7 +2039,10 @@ mod tests {
                 changed == 1
             }));
         }
-        let successes = workers.into_iter().filter(|worker| worker.join().unwrap()).count();
+        let successes = workers.into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|success| *success)
+            .count();
         assert_eq!(successes, 1, "separate connections must serialize the one-time claim");
         let db = Connection::open(&path).unwrap();
         let claims: i64 = db.query_row(
