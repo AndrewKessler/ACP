@@ -15,7 +15,7 @@ M4 is a proof-of-concept security test programme. Passing these tests does not c
 - Verify that SUSPENDED mailboxes cannot receive new submissions or retrieve inbox messages.
 - Verify that GRACE mailboxes cannot receive new submissions but can retrieve queued messages and renew.
 
-**Initial M4A code changes:** challenge/request-ID binding, prekey-publication lease refresh, and regression tests are committed. Local Rust execution is pending.
+**M4A implementation and regression coverage:** challenge/request-ID binding, prekey-publication lease refresh, expiry transitions and renewal protections are committed. The user-reported relay test run passed 28/28 tests at commit `c8c0381`; final clean-pull and acceptance review remain part of M4 close-out.
 
 ## M4B — Authentication, tampering and replay
 
@@ -36,7 +36,9 @@ M4 is a proof-of-concept security test programme. Passing these tests does not c
 - Verify exhausted prekey pools fail closed; no static-key fallback.
 - Verify batch publication is atomic when one item is invalid or duplicated.
 - Exercise concurrent claims using independent database connections, not only the current in-process mutex.
-- Verify TTL is capped by sender request, recipient policy, relay maximum and remaining lease.
+- Verify TTL is capped by sender request, recipient policy, relay maximum and remaining lease. A pure policy helper and boundary tests now cover each cap.
+- Regression tests now verify that a batch containing a duplicate existing prekey rolls back earlier inserts atomically.
+- A separate-file SQLite test exercises the one-time-claim transaction using two independent connections. This validates the database serialization invariant, but does not establish multi-process HTTP server support.
 
 ## M4D — Delivery, ACK, retry and crash recovery
 
@@ -47,13 +49,14 @@ M4 is a proof-of-concept security test programme. Passing these tests does not c
 - Verify duplicate delivery never decrypts with an already-consumed prekey or redelivers plaintext.
 - Verify ACK is recipient-authenticated and idempotent.
 - Verify expired and ACKed messages become tombstones and are not redelivered.
-- Restart the relay and verify messages, claims, ACK state and tombstones persist.
+- Restart the relay and verify messages, claims, ACK state and tombstones persist. A file-backed database reopen test now verifies ACK tombstone and claim persistence.
+- SDK outbox retry and recipient duplicate-recovery tests now recreate the `MailAgent` against the same local store to model a client process restart. Actual relay process-kill fault injection remains outstanding.
 
 ## M4E — End-to-end and interoperability
 
 - Run two independent identities through real ML-KEM-768, HKDF-SHA384, AES-256-GCM and ML-DSA-65.
-- Verify tampered ciphertext fails AEAD authentication.
-- Verify wrong recipient, prekey, claim, message ID or KDF context cannot decrypt.
+- Verify tampered ciphertext fails AEAD authentication. The Python test now flips a ciphertext bit and expects AEAD authentication failure.
+- Verify wrong recipient, prekey, claim, message ID or KDF context cannot decrypt. The Python negative test now changes each KDF context field independently and expects authentication failure.
 - Verify Rust/Python known-answer and interoperation vectors.
 - Verify SDK outbox retry and recipient deduplication against a live relay.
 
