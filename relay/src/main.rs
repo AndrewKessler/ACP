@@ -340,7 +340,7 @@ fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let db = Connection::open(&db_path)?;
+    let mut db = Connection::open(&db_path)?;
     println!("ACP SQLite database: {}", db_path.display());
     db.execute_batch(&format!(
         "PRAGMA journal_mode=WAL;
@@ -364,6 +364,7 @@ fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
          {}",
         mail::schema_sql()
     ))?;
+    mail::cleanup_on_startup(&mut db).map_err(std::io::Error::other)?;
     Ok(db)
 }
 
