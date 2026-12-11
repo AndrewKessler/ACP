@@ -35,10 +35,8 @@ rustup toolchain install stable
 Use the tested release branch or tag. Do not deploy an untested working branch.
 
 ```bash
-sudo mkdir -p /opt
-sudo chown "$USER":"$USER" /opt
-git clone https://github.com/AndrewKessler/ACP.git /opt/ACP
-cd /opt/ACP
+git clone https://github.com/AndrewKessler/ACP.git "$HOME/ACP"
+cd "$HOME/ACP"
 git checkout <tested-release-ref>
 cargo build --release --manifest-path relay/Cargo.toml
 ```
