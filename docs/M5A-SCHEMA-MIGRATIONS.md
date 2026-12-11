@@ -30,8 +30,6 @@ The database path remains relative to the relay working directory by default. `A
 
 MAIL storage controls currently include a maximum of 1,000 outstanding (AVAILABLE or CLAIMED) prekeys per mailbox and 50 MiB of unacknowledged, unexpired message envelopes per recipient mailbox. Quota rejections use HTTP 507. A database-full error is also mapped to HTTP 507 where it is surfaced by the relay.
 
-The default database path remains relative to the relay working directory. `ACP_DATABASE_PATH` continues to override it.
-
 ## Test coverage added
 
 The migration tests use in-memory SQLite databases and cover:
