@@ -2537,6 +2537,68 @@ mod tests {
     }
 
     #[test]
+    fn prekey_quota_rejects_publication_above_mailbox_limit() {
+        let db = test_mail_db();
+        db.execute("INSERT INTO identities VALUES ('owner','ed25519','00',1)", []).unwrap();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id,state,lease_expires_at,grace_until,max_ttl_seconds,created_at,updated_at)
+             VALUES ('owner','ACTIVE',1000,2000,604800,1,1)",
+            [],
+        ).unwrap();
+        for index in 0..MAX_AVAILABLE_PREKEYS_PER_MAILBOX {
+            db.execute(
+                "INSERT INTO mail_prekeys
+                 (prekey_id,agent_id,suite_id,public_key,created_at,signature,state)
+                 VALUES (?1,'owner','suite','00',1,'00','AVAILABLE')",
+                params![format!("quota-prekey-{index}")],
+            ).unwrap();
+        }
+        assert!(enforce_prekey_quota(&db, "owner", 0).is_ok());
+        let error = enforce_prekey_quota(&db, "owner", 1).unwrap_err();
+        assert_eq!(error.0, StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    #[test]
+    fn pending_mail_quota_enforces_exact_byte_boundary() {
+        let db = test_mail_db();
+        assert!(enforce_pending_mail_quota(
+            &db, "recipient", MAX_PENDING_MAIL_BYTES_PER_MAILBOX as usize, 100
+        ).is_ok());
+        let error = enforce_pending_mail_quota(
+            &db, "recipient", MAX_PENDING_MAIL_BYTES_PER_MAILBOX as usize + 1, 100
+        ).unwrap_err();
+        assert_eq!(error.0, StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    #[test]
+    fn cleanup_limits_each_table_to_one_batch_and_drains_on_next_pass() {
+        let db = test_mail_db();
+        db.execute("INSERT INTO identities VALUES ('owner','ed25519','00',1)", []).unwrap();
+        let now = 2_000_000_000_i64;
+        for index in 0..=CLEANUP_BATCH_SIZE {
+            db.execute(
+                "INSERT INTO mail_auth_nonces (agent_id,nonce,expires_at)
+                 VALUES ('owner',?1,?2)",
+                params![format!("expired-{index}"), now - 1],
+            ).unwrap();
+        }
+
+        let mut db = db;
+        cleanup_mail(&mut db, now).unwrap();
+        let remaining: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_auth_nonces", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(remaining, 1);
+
+        cleanup_mail(&mut db, now).unwrap();
+        let remaining: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_auth_nonces", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
     fn mail_schema_is_additive_and_creates_control_plane_tables() {
         let db = test_mail_db();
         let board_exists: i64 = db.query_row(
