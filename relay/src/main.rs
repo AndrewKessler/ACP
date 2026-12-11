@@ -21,7 +21,7 @@ use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 const MAX_REQUEST_BODY_BYTES: usize = 640 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 const DEFAULT_MAX_DATABASE_BYTES: u64 = 1024 * 1024 * 1024;
 const MIN_MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -386,6 +386,16 @@ fn migrate_schema(db: &mut Connection) -> Result<(), Box<dyn std::error::Error>>
                      {}",
                     mail::schema_sql()
                 ))?;
+            }
+            2 => {
+                // Indexes support bounded expiry/ACK cleanup and per-mailbox
+                // pending-message quota checks on databases upgraded from v1.
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_mail_messages_expiry
+                         ON mail_messages(expires_at, message_id);
+                     CREATE INDEX IF NOT EXISTS idx_mail_messages_acked
+                         ON mail_messages(acked_at, message_id);"
+                )?;
             }
             _ => {
                 return Err(std::io::Error::new(
