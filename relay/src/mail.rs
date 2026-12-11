@@ -1433,6 +1433,10 @@ pub fn schema_sql() -> &'static str {
      );
      CREATE INDEX IF NOT EXISTS idx_mail_messages_inbox
          ON mail_messages(recipient_agent_id, acked_at, expires_at, accepted_at);
+     CREATE INDEX IF NOT EXISTS idx_mail_messages_expiry
+         ON mail_messages(expires_at, message_id);
+     CREATE INDEX IF NOT EXISTS idx_mail_messages_acked
+         ON mail_messages(acked_at, message_id);
      CREATE INDEX IF NOT EXISTS idx_mail_auth_nonces_expiry ON mail_auth_nonces(expires_at);
      CREATE INDEX IF NOT EXISTS idx_mail_lease_challenges_expiry ON mail_lease_challenges(expires_at);
      CREATE INDEX IF NOT EXISTS idx_mail_claims_expiry ON mail_claims(expires_at);
