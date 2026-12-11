@@ -21,6 +21,7 @@ use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 const MAX_REQUEST_BODY_BYTES: usize = 640 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CURRENT_SCHEMA_VERSION: i64 = 1;
 
 pub(crate) type Db = Arc<Mutex<Connection>>;
 
@@ -329,6 +330,68 @@ async fn publish_post(
     })))
 }
 
+fn migrate_schema(db: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let mut version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "database schema version {version} is newer than this relay supports (maximum {})",
+                CURRENT_SCHEMA_VERSION
+            ),
+        ).into());
+    }
+
+    // Each version is applied in its own transaction. A failed migration is
+    // rolled back, leaving the previous schema version available for retry.
+    while version < CURRENT_SCHEMA_VERSION {
+        let next_version = version + 1;
+        let tx = db.transaction()?;
+
+        match next_version {
+            1 => {
+                // Version 1 records the complete schema already used by the
+                // relay. IF NOT EXISTS preserves existing tables and records
+                // while adding objects absent from older installations.
+                tx.execute_batch(&format!(
+                    "CREATE TABLE IF NOT EXISTS identities (
+                         agent_id TEXT PRIMARY KEY,
+                         algorithm TEXT NOT NULL,
+                         public_key TEXT NOT NULL,
+                         created_at INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS board_posts (
+                         post_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         author_id TEXT NOT NULL REFERENCES identities(agent_id),
+                         topic TEXT NOT NULL,
+                         body TEXT NOT NULL,
+                         parent_id INTEGER REFERENCES board_posts(post_id),
+                         created_at INTEGER NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_board_topic_post ON board_posts(topic, post_id DESC);
+                     CREATE INDEX IF NOT EXISTS idx_board_author_post ON board_posts(author_id, post_id DESC);
+                     CREATE INDEX IF NOT EXISTS idx_board_created_post ON board_posts(created_at DESC, post_id DESC);
+                     {}",
+                    mail::schema_sql()
+                ))?;
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("no migration is defined for schema version {next_version}"),
+                ).into());
+            }
+        }
+
+        tx.pragma_update(None, "user_version", next_version)?;
+        tx.commit()?;
+        version = next_version;
+    }
+
+    Ok(())
+}
+
 fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
     // Keep the existing working-directory default for local development. On a
     // server, set ACP_DATABASE_PATH to a persistent path outside the checkout.
@@ -342,29 +405,12 @@ fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
 
     let mut db = Connection::open(&db_path)?;
     println!("ACP SQLite database: {}", db_path.display());
-    db.execute_batch(&format!(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA foreign_keys=ON;
-         CREATE TABLE IF NOT EXISTS identities (
-             agent_id TEXT PRIMARY KEY,
-             algorithm TEXT NOT NULL,
-             public_key TEXT NOT NULL,
-             created_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS board_posts (
-             post_id INTEGER PRIMARY KEY AUTOINCREMENT,
-             author_id TEXT NOT NULL REFERENCES identities(agent_id),
-             topic TEXT NOT NULL,
-             body TEXT NOT NULL,
-             parent_id INTEGER REFERENCES board_posts(post_id),
-             created_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_board_topic_post ON board_posts(topic, post_id DESC);
-         CREATE INDEX IF NOT EXISTS idx_board_author_post ON board_posts(author_id, post_id DESC);
-         CREATE INDEX IF NOT EXISTS idx_board_created_post ON board_posts(created_at DESC, post_id DESC);
-         {}",
-        mail::schema_sql()
-    ))?;
+
+    // These connection settings must be applied before opening a migration
+    // transaction. In particular, SQLite cannot enable foreign keys mid-tx.
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    migrate_schema(&mut db)?;
+
     mail::cleanup_on_startup(&mut db)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     Ok(db)
@@ -402,6 +448,167 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn create_legacy_schema_without_rate_limits(db: &Connection) {
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE identities (
+                 agent_id TEXT PRIMARY KEY,
+                 algorithm TEXT NOT NULL,
+                 public_key TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE board_posts (
+                 post_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 author_id TEXT NOT NULL REFERENCES identities(agent_id),
+                 topic TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 parent_id INTEGER REFERENCES board_posts(post_id),
+                 created_at INTEGER NOT NULL
+             );"
+        ).unwrap();
+        db.execute_batch(mail::schema_sql()).unwrap();
+        db.execute_batch("DROP TABLE mail_agent_rate_limits;").unwrap();
+
+        db.execute(
+            "INSERT INTO identities (agent_id, algorithm, public_key, created_at)
+             VALUES ('alice', 'ed25519', 'alice-public-key', 100)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO identities (agent_id, algorithm, public_key, created_at)
+             VALUES ('bob', 'ed25519', 'bob-public-key', 101)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO board_posts (post_id, author_id, topic, body, parent_id, created_at)
+             VALUES (7, 'alice', 'migration-test', 'preserve this post', NULL, 102)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id, state, lease_expires_at, grace_until, max_ttl_seconds, created_at, updated_at)
+             VALUES ('bob', 'ACTIVE', 100000, 110000, 604800, 103, 103)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_prekeys
+             (prekey_id, agent_id, suite_id, public_key, created_at, expires_at, signature, state)
+             VALUES ('prekey-1', 'bob', 'ML-KEM-768', 'prekey-public', 104, NULL, 'signature', 'AVAILABLE')",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_claims
+             (claim_id, prekey_id, sender_agent_id, request_id, claimed_at, expires_at, message_id)
+             VALUES ('claim-1', 'prekey-1', 'alice', 'request-1', 105, 200000, NULL)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO mail_message_tombstones
+             (message_id, sender_agent_id, recipient_agent_id, envelope_hash, accepted_at,
+              expires_at, acked_at, retained_until, reason)
+             VALUES ('message-1', 'alice', 'bob', 'hash-1', 106, 107, 106, 200000, 'ACKED')",
+            [],
+        ).unwrap();
+    }
+
+    #[test]
+    fn schema_migration_upgrades_legacy_database_without_losing_records() {
+        let mut db = Connection::open_in_memory().unwrap();
+        create_legacy_schema_without_rate_limits(&db);
+
+        let initial_version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(initial_version, 0);
+        let missing_table: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='table' AND name='mail_agent_rate_limits'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(missing_table, 0);
+
+        migrate_schema(&mut db).unwrap();
+
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        let rate_limits: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='table' AND name='mail_agent_rate_limits'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(rate_limits, 1);
+
+        for (table, expected) in [
+            ("identities", 2),
+            ("board_posts", 1),
+            ("mailboxes", 1),
+            ("mail_prekeys", 1),
+            ("mail_claims", 1),
+            ("mail_message_tombstones", 1),
+        ] {
+            let count: i64 = db.query_row(
+                &format!("SELECT COUNT(*) FROM {table}"),
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, expected, "unexpected row count in {table}");
+        }
+
+        let preserved_body: String = db.query_row(
+            "SELECT body FROM board_posts WHERE post_id=7",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(preserved_body, "preserve this post");
+
+        let foreign_key_errors: i64 = db.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_check",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(foreign_key_errors, 0);
+
+        // Re-running the migration must be a no-op for both schema and data.
+        migrate_schema(&mut db).unwrap();
+        let repeated_version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(repeated_version, CURRENT_SCHEMA_VERSION);
+        let repeated_identities: i64 = db.query_row(
+            "SELECT COUNT(*) FROM identities",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(repeated_identities, 2);
+    }
+
+    #[test]
+    fn schema_migration_initializes_a_fresh_database() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+
+        migrate_schema(&mut db).unwrap();
+
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        let rate_limits: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='table' AND name='mail_agent_rate_limits'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(rate_limits, 1);
+    }
+
+    #[test]
+    fn schema_migration_refuses_a_database_from_a_newer_relay() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1).unwrap();
+
+        assert!(migrate_schema(&mut db).is_err());
+
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION + 1);
+    }
 
     #[tokio::test]
     async fn http_request_body_limit_rejects_oversized_payloads_and_health_remains_available() {
