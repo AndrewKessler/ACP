@@ -469,10 +469,11 @@ fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
     // These connection settings must be applied before opening a migration
     // transaction. In particular, SQLite cannot enable foreign keys mid-tx.
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-    let max_database_bytes = std::env::var("ACP_MAX_DATABASE_BYTES")
-        .map(|value| value.parse::<u64>())
-        .transpose()?
-        .unwrap_or(DEFAULT_MAX_DATABASE_BYTES);
+    let max_database_bytes = match std::env::var("ACP_MAX_DATABASE_BYTES") {
+        Ok(value) => value.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => DEFAULT_MAX_DATABASE_BYTES,
+        Err(error) => return Err(error.into()),
+    };
     set_database_size_limit(&db, max_database_bytes)?;
     migrate_schema(&mut db)?;
 
