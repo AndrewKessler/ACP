@@ -1072,7 +1072,7 @@ async fn submit_mail(
     let accepted_at = now;
     let expires_at = accepted_at + effective_ttl;
     let envelope_json = serde_json::to_string(&input)
-        .map_err(db_error)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     enforce_pending_mail_quota(
         &db,
         &input.recipient_agent_id,
