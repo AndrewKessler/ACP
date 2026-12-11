@@ -511,10 +511,12 @@ async fn main() {
         loop {
             interval.tick().await;
             match maintenance_db.lock() {
-                Ok(mut db) => {
-                    if let Err(error) = mail::cleanup_maintenance(&mut db) {
-                        eprintln!("event=cleanup_failed error={error}");
+                Ok(mut db) => match mail::cleanup_maintenance(&mut db) {
+                    Ok(rows) if rows > 0 => {
+                        eprintln!("event=cleanup_complete rows={rows}");
                     }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("event=cleanup_failed error={error}"),
                 }
                 Err(_) => eprintln!("event=cleanup_failed error=database_lock_poisoned"),
             }
