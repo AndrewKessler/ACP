@@ -1232,7 +1232,8 @@ async fn ack_mail(
     }))
 }
 
-fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String)> {
+fn cleanup_mail(db: &mut Connection, now: i64) -> Result<usize, (StatusCode, String)> {
+    let mut rows_processed = 0usize;
     let tx = db.transaction().map_err(db_error)?;
     let batch = CLEANUP_BATCH_SIZE;
 
@@ -1245,6 +1246,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     tx.execute(
         "DELETE FROM mail_lease_challenges
@@ -1254,6 +1256,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now - LEASE_CHALLENGE_RETENTION_SECONDS, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     // Expire claimed prekeys only when their unbound claim has expired.
     tx.execute(
@@ -1268,6 +1271,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     tx.execute(
         "UPDATE mail_prekeys SET state = 'EXPIRED'
@@ -1278,6 +1282,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     // A message protects its claim and prekey until the message is removed.
     tx.execute(
@@ -1291,6 +1296,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     tx.execute(
         "DELETE FROM mail_prekeys
@@ -1307,6 +1313,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now - PREKEY_RETENTION_SECONDS, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     tx.execute(
         "DELETE FROM mail_agent_rate_limits
@@ -1316,6 +1323,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now - AGENT_RATE_WINDOW_SECONDS, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     // Insert tombstones in bounded batches, then delete only messages for
     // which a tombstone exists. This is restart-safe if cleanup is interrupted.
@@ -1331,6 +1339,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          LIMIT ?3",
         params![now, now + TOMBSTONE_RETENTION_SECONDS, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     tx.execute(
         "DELETE FROM mail_messages
@@ -1344,6 +1353,7 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     tx.execute(
         "DELETE FROM mail_message_tombstones
@@ -1353,17 +1363,18 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
          )",
         params![now, batch],
     ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
     tx.commit().map_err(db_error)?;
-    Ok(())
+    Ok(rows_processed)
 }
 
 /// Run the bounded retention sweep once when the relay opens its database.
 pub(crate) fn cleanup_on_startup(db: &mut Connection) -> Result<(), String> {
-    cleanup_maintenance(db)
+    cleanup_maintenance(db).map(|_| ())
 }
 
-pub(crate) fn cleanup_maintenance(db: &mut Connection) -> Result<(), String> {
+pub(crate) fn cleanup_maintenance(db: &mut Connection) -> Result<usize, String> {
     cleanup_mail(db, now_unix()).map_err(|(status, message)| format!("{status}: {message}"))
 }
 
