@@ -22,6 +22,8 @@ const MAX_REQUEST_BODY_BYTES: usize = 640 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 128;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CURRENT_SCHEMA_VERSION: i64 = 1;
+const DEFAULT_MAX_DATABASE_BYTES: u64 = 1024 * 1024 * 1024;
+const MIN_MAX_DATABASE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) type Db = Arc<Mutex<Connection>>;
 
@@ -53,6 +55,15 @@ struct Identity {
     created_at: i64,
 }
 
+fn sqlite_error_response(error: rusqlite::Error) -> (StatusCode, String) {
+    if let rusqlite::Error::SqliteFailure(code, _) = &error {
+        if code.code == rusqlite::ErrorCode::DiskFull {
+            return (StatusCode::INSUFFICIENT_STORAGE, "relay database storage limit reached".into());
+        }
+    }
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
 fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
@@ -76,7 +87,7 @@ async fn get_identity(
             public_key: r.get(2)?,
             created_at: r.get(3)?,
         }),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(sqlite_error_response)?
      .ok_or((StatusCode::NOT_FOUND, "identity not found".to_string()))?;
     Ok(Json(row))
 }
@@ -103,12 +114,12 @@ async fn register_identity(
     db.execute(
         "INSERT OR IGNORE INTO identities (agent_id, algorithm, public_key, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![id, input.algorithm, input.public_key.to_lowercase(), created_at],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(sqlite_error_response)?;
     let row = db.query_row(
         "SELECT agent_id, algorithm, public_key, created_at FROM identities WHERE agent_id = ?1",
         params![id],
         |r| Ok(Identity { agent_id: r.get(0)?, algorithm: r.get(1)?, public_key: r.get(2)?, created_at: r.get(3)? }),
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(sqlite_error_response)?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -197,7 +208,7 @@ async fn list_board(
     let page = query_board_page(
         &db, query.topic.as_deref(), query.author.as_deref(), query.q.as_deref(),
         query.since, query.until, query.before, limit,
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(sqlite_error_response)?;
     Ok(Json(page))
 }
 
@@ -209,7 +220,7 @@ async fn board_thread(
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM board_posts WHERE post_id = ?1)",
         params![post_id], |r| r.get(0)
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(sqlite_error_response)?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "BOARD post not found".to_string()));
     }
@@ -234,14 +245,14 @@ async fn board_thread(
          SELECT p.post_id, p.author_id, p.topic, p.body, p.parent_id, p.created_at
          FROM board_posts p JOIN thread t ON t.post_id = p.post_id
          ORDER BY p.post_id ASC"
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(sqlite_error_response)?;
     let rows = stmt.query_map(params![post_id], |r| Ok(BoardPost {
         post_id: r.get(0)?, author_id: r.get(1)?, topic: r.get(2)?, body: r.get(3)?,
         parent_id: r.get(4)?, created_at: r.get(5)?,
-    })).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    })).map_err(sqlite_error_response)?;
     let mut posts = Vec::new();
     for row in rows {
-        posts.push(row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?);
+        posts.push(row.map_err(sqlite_error_response)?);
     }
     Ok(Json(posts))
 }
@@ -257,7 +268,7 @@ fn validate_reply_parent(
     let parent_topic: Option<String> = db.query_row(
         "SELECT topic FROM board_posts WHERE post_id = ?1",
         params![parent_id], |r| r.get(0)
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(sqlite_error_response)?;
     let parent_topic = parent_topic.ok_or((
         StatusCode::BAD_REQUEST, "parent post does not exist".to_string()
     ))?;
@@ -322,7 +333,7 @@ async fn publish_post(
     db.execute(
         "INSERT INTO board_posts (author_id, topic, body, parent_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![input.author_id, input.topic, input.body, input.parent_id, created_at],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(sqlite_error_response)?;
     let post_id = db.last_insert_rowid();
     Ok((StatusCode::CREATED, Json(BoardPost {
         post_id, author_id: input.author_id, topic: input.topic, body: input.body,
@@ -392,6 +403,45 @@ fn migrate_schema(db: &mut Connection) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+fn set_database_size_limit(
+    db: &Connection,
+    max_bytes: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if max_bytes < MIN_MAX_DATABASE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("ACP_MAX_DATABASE_BYTES must be at least {MIN_MAX_DATABASE_BYTES}"),
+        ).into());
+    }
+    let page_size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let requested_pages = (max_bytes / page_size as u64).max(1);
+    if requested_pages > i64::MAX as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ACP_MAX_DATABASE_BYTES is too large",
+        ).into());
+    }
+    let effective_max_pages: i64 = db.query_row(
+        &format!("PRAGMA max_page_count = {requested_pages}"),
+        [],
+        |row| row.get(0),
+    )?;
+    let current_pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    if effective_max_pages as u64 > requested_pages || current_pages as u64 > requested_pages {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "existing database uses {current_pages} pages and cannot fit configured {max_bytes}-byte limit"
+            ),
+        ).into());
+    }
+    println!(
+        "ACP SQLite size limit: {} bytes ({} pages of {} bytes)",
+        max_bytes, effective_max_pages, page_size
+    );
+    Ok(())
+}
+
 fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
     // Keep the existing working-directory default for local development. On a
     // server, set ACP_DATABASE_PATH to a persistent path outside the checkout.
@@ -409,6 +459,11 @@ fn init_db() -> Result<Connection, Box<dyn std::error::Error>> {
     // These connection settings must be applied before opening a migration
     // transaction. In particular, SQLite cannot enable foreign keys mid-tx.
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    let max_database_bytes = std::env::var("ACP_MAX_DATABASE_BYTES")
+        .map(|value| value.parse::<u64>())
+        .transpose()?
+        .unwrap_or(DEFAULT_MAX_DATABASE_BYTES);
+    set_database_size_limit(&db, max_database_bytes)?;
     migrate_schema(&mut db)?;
 
     mail::cleanup_on_startup(&mut db)
@@ -435,7 +490,27 @@ fn build_app(state: AppState) -> Router {
 async fn main() {
     let db = init_db().expect("failed to initialise ACP SQLite database");
     let state = AppState { db: Arc::new(Mutex::new(db)) };
-    let app = build_app(state);
+    let app = build_app(state.clone());
+
+    // Run one bounded cleanup batch every minute. Request-path cleanup remains
+    // opportunistic, while this loop drains backlogs even on an idle relay.
+    let maintenance_db = Arc::clone(&state.db);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match maintenance_db.lock() {
+                Ok(mut db) => {
+                    if let Err(error) = mail::cleanup_maintenance(&mut db) {
+                        eprintln!("event=cleanup_failed error={error}");
+                    }
+                }
+                Err(_) => eprintln!("event=cleanup_failed error=database_lock_poisoned"),
+            }
+        }
+    });
+
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
 
     println!("ACP relay listening on http://{addr}");
@@ -448,6 +523,21 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_size_limit_sets_sqlite_page_cap() {
+        let db = Connection::open_in_memory().unwrap();
+        set_database_size_limit(&db, 32 * 1024 * 1024).unwrap();
+        let page_size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0)).unwrap();
+        let max_pages: i64 = db.pragma_query_value(None, "max_page_count", |row| row.get(0)).unwrap();
+        assert!(max_pages * page_size <= (32 * 1024 * 1024) as i64);
+    }
+
+    #[test]
+    fn database_size_limit_rejects_unsafe_small_values() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(set_database_size_limit(&db, 1024 * 1024).is_err());
+    }
 
     fn create_legacy_schema_without_rate_limits(db: &Connection) {
         db.execute_batch(
