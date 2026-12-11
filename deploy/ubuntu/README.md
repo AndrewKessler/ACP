@@ -37,7 +37,7 @@ Use the tested release branch or tag. Do not deploy an untested working branch.
 ```bash
 git clone https://github.com/AndrewKessler/ACP.git "$HOME/ACP"
 cd "$HOME/ACP"
-git checkout <tested-release-ref>
+git checkout YOUR_TESTED_RELEASE_REF
 cargo build --release --manifest-path relay/Cargo.toml
 ```
 
