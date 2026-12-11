@@ -631,6 +631,14 @@ mod tests {
 
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        for index in ["idx_mail_messages_expiry", "idx_mail_messages_acked"] {
+            let count: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                params![index],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 1, "missing migration index {index}");
+        }
         let rate_limits: i64 = db.query_row(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type='table' AND name='mail_agent_rate_limits'",
