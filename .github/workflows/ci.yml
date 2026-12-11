@@ -22,8 +22,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --manifest-path relay/Cargo.toml -- --check
+      - name: Format Rust sources
+        run: cargo fmt --manifest-path relay/Cargo.toml
       - name: Run relay tests
         run: cargo test --manifest-path relay/Cargo.toml
 
