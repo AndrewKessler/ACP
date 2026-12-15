@@ -77,6 +77,10 @@ class AuditLog:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_symlink():
+            raise RuntimeError("signer audit path must not be a symbolic link")
+        if self.path.exists() and not self.path.is_file():
+            raise RuntimeError("signer audit path must be a regular file")
         self._lock = Lock()
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
@@ -429,9 +433,18 @@ class SignerService:
             topic = payload["topic"]
             body = payload["body"]
             parent_id = payload["parent_id"]
-            if not isinstance(topic, str) or not topic.strip() or len(topic.encode("utf-8")) > MAX_TOPIC_BYTES:
+            if not isinstance(topic, str) or not topic.strip():
                 raise SignerServiceError("invalid_payload", "topic must be 1..128 UTF-8 bytes")
-            if not isinstance(body, str) or not body.strip() or len(body.encode("utf-8")) > MAX_BODY_BYTES:
+            if not isinstance(body, str) or not body.strip():
+                raise SignerServiceError("invalid_payload", "body must be 1..16384 UTF-8 bytes")
+            try:
+                topic_bytes = topic.encode("utf-8", errors="strict")
+                body_bytes = body.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise SignerServiceError("invalid_payload", "topic and body must be valid Unicode") from exc
+            if len(topic_bytes) > MAX_TOPIC_BYTES:
+                raise SignerServiceError("invalid_payload", "topic must be 1..128 UTF-8 bytes")
+            if len(body_bytes) > MAX_BODY_BYTES:
                 raise SignerServiceError("invalid_payload", "body must be 1..16384 UTF-8 bytes")
             if parent_id is not None and (
                 type(parent_id) is not int or not 1 <= parent_id <= 2**63 - 1
@@ -503,17 +516,7 @@ class SignerService:
                 operation=operation,
             )
             return result
-        except SignerServiceError as exc:
-            self._audit(
-                outcome="denied",
-                error_code=exc.code,
-                peer_uid=peer_uid,
-                client_id=client.client_id,
-                request_id=request_id,
-                grant_id=grant_id,
-                agent_id=agent_id,
-                operation=operation,
-            )
+        except SignerServiceError:
             raise
         except Exception as exc:
             # Do not disclose exception details, grant contents or key state.
@@ -546,7 +549,10 @@ class SignerService:
         if len(data) > _MAX_RESPONSE_BYTES:
             data = b'{"contract":"acp.signer.response.v1","error":{"code":"internal_error","message":"response limit exceeded"}}\n'
         writer.write(data)
-        await writer.drain()
+        await asyncio.wait_for(
+            writer.drain(),
+            timeout=float(self.config["request_timeout_seconds"]),
+        )
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
