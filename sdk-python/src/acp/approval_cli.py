@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import sys
 from pathlib import Path
 
+from . import identity
 from .approval import (
     ApprovalError,
     _read_json_object,
@@ -52,6 +54,13 @@ def main() -> None:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    create = sub.add_parser(
+        "create-issuer",
+        help="Create a separate encrypted approval identity without registering it on the relay",
+    )
+    create.add_argument("--name", default="ApprovalAuthority")
+    create.add_argument("--algorithm", choices=identity.ALGORITHMS, default="ml-dsa-65")
+
     issuer = sub.add_parser(
         "show-issuer",
         help="Display public approval issuer metadata for signer configuration",
@@ -68,6 +77,27 @@ def main() -> None:
 
     signer: LocalEncryptedFileSigner | None = None
     try:
+        if args.command == "create-issuer":
+            if not sys.stdin.isatty() or not sys.stderr.isatty():
+                raise ApprovalError("issuer creation requires an interactive terminal")
+            if not args.name or len(args.name) > 64:
+                raise ApprovalError("issuer name must be 1..64 characters")
+            first = getpass.getpass("New approval identity passphrase (minimum 12 characters): ")
+            second = getpass.getpass("Confirm approval identity passphrase: ")
+            if first != second:
+                raise ApprovalError("passphrases do not match")
+            created = identity.create_identity(args.name, args.algorithm, first)
+            os.chmod(identity.identity_dir(), 0o700)
+            os.chmod(identity.identity_dir() / f"{args.name}.json", 0o600)
+            print(json.dumps({
+                "name": created["name"],
+                "agent_id": created["agent_id"],
+                "algorithm": created["algorithm"],
+                "public_key": created["public_key"],
+                "registered_on_relay": False,
+            }, indent=2, sort_keys=True))
+            return
+
         profile = load_approval_profile(args.profile)
         if args.command == "show-issuer":
             print(json.dumps(load_approval_public_metadata(profile), indent=2, sort_keys=True))
