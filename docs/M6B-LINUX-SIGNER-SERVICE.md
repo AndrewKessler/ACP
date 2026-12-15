@@ -93,7 +93,7 @@ sudo install -d -o acp-signer -g acp-signer -m 0700 /var/lib/acp-signer/identiti
 # systemd also creates /var/log/acp-signer under the service account.
 \`\`\`
 
-Do not run this outline blindly on the live host. First inspect whether either account/group already exists, confirm the actual ACP-MCP runtime UID and its supplementary groups, and agree how the existing encrypted Charlie identity and independent approval issuer key will be provisioned. Do not copy or move identity material until there is a verified backup and an agreed custody owner.
+Do not run this outline blindly on the live host. First inspect whether either account/group already exists, confirm the actual ACP-MCP runtime UID and its supplementary groups, and agree how the existing encrypted Charlie identity will be provisioned. Obtain the approval issuer public key from the workstation-side acp-approve CLI. Never copy the approval private identity or its passphrase to the signer host. Do not copy or move Charlie identity material until there is a verified backup and an agreed custody owner.
 
 For a production install, create a dedicated Python virtual environment, install the SDK from a reviewed immutable commit, install the service unit as \`/etc/systemd/system/acp-signer.service\`, and place the validated configuration at \`/etc/acp-signer/config.json\`. The unit loads the passphrase via \`LoadCredential\`; do not put the passphrase in an environment variable or command line.
 
@@ -110,7 +110,7 @@ sudo -u acp-signer env ACP_HOME=/var/lib/acp-signer \\
   --config /etc/acp-signer/config.json --check-config
 \`\`\`
 
-For actual systemd execution, systemd supplies \`CREDENTIALS_DIRECTORY\` automatically. Then use \`systemctl start acp-signer\` and inspect \`systemctl status acp-signer\` plus the private audit file. Do not enable it for ACP-MCP until the independent approval authority is operational and the service contract has been security-reviewed.
+For actual systemd execution, systemd supplies \`CREDENTIALS_DIRECTORY\` automatically. Then use \`systemctl start acp-signer\` and inspect \`systemctl status acp-signer\` plus the private audit file. Do not enable it for ACP-MCP until the workstation-side acp-approve CLI and its independently held approval key have been tested end to end, the public issuer key has been pinned here, and the service contract has been security-reviewed.
 
 ## 7. Tests
 
