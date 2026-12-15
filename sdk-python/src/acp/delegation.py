@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -159,12 +160,14 @@ def _validate_claim_shapes(claims: Mapping[str, Any]) -> None:
 
     signature = claims.get("signature")
     if signature is not None:
-        if not isinstance(signature, str) or not signature or len(signature) > 20000:
-            raise ValueError("signature must be a non-empty hexadecimal string")
-        try:
-            bytes.fromhex(signature)
-        except ValueError as exc:
-            raise ValueError("signature must be hexadecimal") from exc
+        if (
+            not isinstance(signature, str)
+            or not signature
+            or len(signature) > 20000
+            or len(signature) % 2 != 0
+            or not re.fullmatch(r"[0-9a-f]+", signature)
+        ):
+            raise ValueError("signature must be a non-empty lowercase hexadecimal string")
 
 
 def verify_authorization_grant(
@@ -251,11 +254,14 @@ class GrantReplayStore:
     """SQLite-backed one-use grant/nonce store; database errors fail closed."""
 
     def __init__(self, database_path: str | Path) -> None:
-        self.database_path = str(database_path)
-        if self.database_path == ":memory:":
+        raw_path = str(database_path)
+        if raw_path == ":memory:":
             raise ValueError("replay protection requires a persistent file-backed database")
-        Path(self.database_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db:
+        path = Path(raw_path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_path = str(path)
+        db = self._connect()
+        try:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("""
@@ -266,6 +272,13 @@ class GrantReplayStore:
                     consumed_at INTEGER NOT NULL
                 )
             """)
+        finally:
+            db.close()
+        try:
+            os.chmod(self.database_path, 0o600)
+        except OSError:
+            # Windows ACLs are managed by the containing service directory.
+            pass
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.database_path, timeout=5.0)
