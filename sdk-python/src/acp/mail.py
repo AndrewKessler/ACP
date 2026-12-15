@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from pqcrypto.kem.ml_kem_768 import decaps, encaps, keygen
 
 from . import identity as local_identity
+from .signing import LocalEncryptedFileSigner
 
 SUITE_ID = "ml-kem-768-hkdf-sha384-aes256gcm-v1"
 DEFAULT_LEASE_SECONDS = 7 * 24 * 60 * 60
@@ -167,11 +168,18 @@ class MailAgent:
         self, http: httpx.AsyncClient, identity_name: str, passphrase: str,
     ) -> None:
         self.http = http
-        self.document, self.signing_secret = local_identity.load_identity(identity_name, passphrase)
+        self.signer = LocalEncryptedFileSigner.load(identity_name, passphrase)
         self.identity_name = identity_name
-        self.agent_id = self.document["agent_id"]
-        self.algorithm = self.document["algorithm"]
-        self.public_key = bytes.fromhex(self.document["public_key"])
+        self.agent_id = self.signer.identity.agent_id
+        self.algorithm = self.signer.identity.algorithm
+        self.public_key = self.signer.identity.public_key
+        # Preserve the public metadata shape used by mailbox registration.
+        self.document = {
+            "name": self.signer.identity.name,
+            "agent_id": self.signer.identity.agent_id,
+            "algorithm": self.signer.identity.algorithm,
+            "public_key": self.signer.identity.public_key.hex(),
+        }
         self.passphrase = passphrase
         root = local_identity.identity_dir().parent
         self.prekey_dir = root / "mail-prekeys" / identity_name
@@ -229,7 +237,12 @@ class MailAgent:
                 db.execute("ALTER TABLE local_mail_messages ADD COLUMN envelope_hash TEXT")
 
     def _sign(self, message: bytes) -> bytes:
-        return local_identity.sign_message(self.algorithm, self.signing_secret, message)
+        """Sign canonical ACP bytes through the configured local provider."""
+        return self.signer.sign(message)
+
+    def close(self) -> None:
+        """Release the in-memory signer reference when this agent is no longer used."""
+        self.signer.close()
 
     def _auth_headers(self, domain: bytes, fields: bytes) -> dict[str, str]:
         timestamp = int(time.time())
