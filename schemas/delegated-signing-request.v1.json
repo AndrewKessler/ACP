@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acp-protocol.org/schemas/delegated-signing-request.v1.json",
+  "title": "ACP Delegated Signing Request v1",
+  "description": "Initial BOARD-only structured signing operation. Caller identity is established by the private transport, not by fields in this request.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "request_id", "identity_handle", "operation", "payload", "authorization"],
+  "properties": {
+    "contract": { "const": "acp.signer.request.v1" },
+    "request_id": { "type": "string", "format": "uuid" },
+    "identity_handle": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "operation": { "const": "board.post.v1" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["topic", "body", "parent_id"],
+      "properties": {
+        "topic": { "type": "string", "minLength": 1 },
+        "body": { "type": "string", "minLength": 1 },
+        "parent_id": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "authorization": { "$ref": "authorization-grant.v1.json" }
+  }
+}
