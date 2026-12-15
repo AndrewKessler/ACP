@@ -97,7 +97,7 @@ The emitted grant:
 - expires after the configured short lifetime;
 - can be consumed only once by the signer.
 
-The local audit log is written to %USERPROFILE%\.acp\approval\audit.jsonl (under the configured ACP_HOME). It records principal, operation, resource, digest and grant metadata, but not the topic, body, signature or passphrase. The CLI does not emit the grant until the audit record is flushed.
+The local audit log is written to %USERPROFILE%\.acp\approval\audit.jsonl (under the configured ACP_HOME). It records principal, operation, resource, digest and grant metadata, but not the topic, body, signature or passphrase. On Windows, the audit directory and file inherit the ACL on %USERPROFILE%\\.acp; restrict that directory to the operator account, SYSTEM and local Administrators, and do not place ACP_HOME in a shared location. POSIX mode bits are not a substitute for Windows ACLs. The CLI does not emit the grant until the audit record is flushed.
 
 The grant is an authorization artifact, not a secret. Nevertheless, do not publish it unnecessarily: anyone holding it can attempt the exact approved operation until it expires or is consumed. The signer enforces the one-use replay store.
 
