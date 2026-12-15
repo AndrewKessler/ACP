@@ -6,7 +6,6 @@ import getpass
 import json
 import os
 import sys
-from pathlib import Path
 
 from . import identity
 from .approval import (
@@ -82,13 +81,28 @@ def main() -> None:
                 raise ApprovalError("issuer creation requires an interactive terminal")
             if not args.name or len(args.name) > 64:
                 raise ApprovalError("issuer name must be 1..64 characters")
+            identity_directory = identity.identity_dir()
+            if identity_directory.is_symlink():
+                raise ApprovalError("identity directory must not be a symbolic link")
+            if identity_directory.exists():
+                info = identity_directory.stat()
+                if os.name == "posix" and info.st_uid != os.geteuid():
+                    raise ApprovalError("identity directory must be owned by the current user")
+                if not identity_directory.is_dir():
+                    raise ApprovalError("identity path is not a directory")
+                os.chmod(identity_directory, 0o700)
+
             first = getpass.getpass("New approval identity passphrase (minimum 12 characters): ")
             second = getpass.getpass("Confirm approval identity passphrase: ")
             if first != second:
                 raise ApprovalError("passphrases do not match")
-            created = identity.create_identity(args.name, args.algorithm, first)
-            os.chmod(identity.identity_dir(), 0o700)
-            os.chmod(identity.identity_dir() / f"{args.name}.json", 0o600)
+            previous_umask = os.umask(0o077)
+            try:
+                created = identity.create_identity(args.name, args.algorithm, first)
+            finally:
+                os.umask(previous_umask)
+            os.chmod(identity_directory, 0o700)
+            os.chmod(identity_directory / f"{args.name}.json", 0o600)
             print(json.dumps({
                 "name": created["name"],
                 "agent_id": created["agent_id"],
