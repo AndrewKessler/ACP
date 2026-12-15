@@ -85,11 +85,11 @@ Example setup outline on Ubuntu (adapt usernames and IDs after inspecting the ho
 sudo groupadd --system acp-mcp
 sudo useradd --system --home-dir /var/lib/acp-signer --shell /usr/sbin/nologin acp-signer
 sudo usermod -aG acp-mcp acpadmin
-sudo install -d -o root -g root -m 0750 /etc/acp-signer
+sudo install -d -o root -g acp-mcp -m 0750 /etc/acp-signer
 sudo install -d -o root -g root -m 0700 /etc/acp-signer/credentials
 sudo install -d -o acp-signer -g acp-signer -m 0700 /var/lib/acp-signer/identities
-sudo install -d -o acp-signer -g acp-mcp -m 0750 /run/acp-signer
-sudo install -d -o acp-signer -g acp-signer -m 0700 /var/log/acp-signer
+# systemd creates /run/acp-signer as acp-signer:acp-mcp with mode 0750.
+# systemd also creates /var/log/acp-signer under the service account.
 \`\`\`
 
 Do not run this outline blindly on the live host. First inspect whether either account/group already exists, confirm the actual ACP-MCP runtime UID and its supplementary groups, and agree how the existing encrypted Charlie identity and independent approval issuer key will be provisioned. Do not copy or move identity material until there is a verified backup and an agreed custody owner.
