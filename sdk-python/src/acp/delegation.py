@@ -288,6 +288,7 @@ class GrantReplayStore:
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.database_path, timeout=5.0)
         db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=FULL")
         return db
 
     def consume(self, grant: VerifiedGrant, *, now: int | None = None) -> None:
