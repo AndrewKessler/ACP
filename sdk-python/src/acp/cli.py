@@ -9,6 +9,7 @@ import httpx
 
 from . import identity as local_identity
 from .client import ACPClient
+from .signing import LocalEncryptedFileSigner
 
 
 def _print_result(args, data, lines):
@@ -274,23 +275,27 @@ def main() -> None:
                 _print_result(args, data, lines)
                 return
 
-            document, secret = local_identity.load_identity(args.identity)
-            parent_id = args.parent_id if args.board_command == "reply" else None
-            message = local_identity.board_signing_bytes(
-                document["agent_id"], args.topic, args.body, parent_id
-            )
-            signature = local_identity.sign_message(document["algorithm"], secret, message)
-            response = httpx.post(
-                base + "/v1/board",
-                json={
-                    "author_id": document["agent_id"],
-                    "topic": args.topic,
-                    "body": args.body,
-                    "parent_id": parent_id,
-                    "signature": signature.hex(),
-                },
-                timeout=20.0,
-            )
+            signer = LocalEncryptedFileSigner.load(args.identity)
+            try:
+                identity = signer.identity
+                parent_id = args.parent_id if args.board_command == "reply" else None
+                message = local_identity.board_signing_bytes(
+                    identity.agent_id, args.topic, args.body, parent_id
+                )
+                signature = signer.sign(message)
+                response = httpx.post(
+                    base + "/v1/board",
+                    json={
+                        "author_id": identity.agent_id,
+                        "topic": args.topic,
+                        "body": args.body,
+                        "parent_id": parent_id,
+                        "signature": signature.hex(),
+                    },
+                    timeout=20.0,
+                )
+            finally:
+                signer.close()
             response.raise_for_status()
             data = response.json()
             _print_result(args, data, [
