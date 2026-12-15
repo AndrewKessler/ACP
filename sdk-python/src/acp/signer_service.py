@@ -278,7 +278,7 @@ def _validate_config(config: Any) -> dict[str, Any]:
         client_id = item["client_id"]
         handles = item["identity_handles"]
         operations = item["operations"]
-        if type(uid) is not int or uid < 0 or uid in clients:
+        if type(uid) is not int or not 0 <= uid <= 2**32 - 1 or uid in clients:
             raise ValueError("client UIDs must be unique non-negative integers")
         if not isinstance(client_id, str) or not re.fullmatch(r"[!-~]{1,128}", client_id):
             raise ValueError("client_id must be 1..128 visible ASCII characters")
@@ -372,6 +372,8 @@ class SignerService:
             raise ValueError("signer configuration exceeds 1 MiB")
         parsed = _load_json_object(raw)
         config = _validate_config(parsed)
+        if os.geteuid() in config["_clients"]:
+            raise RuntimeError("authorized client UIDs must differ from the signer service UID")
 
         signers: dict[str, LocalEncryptedFileSigner] = {}
         try:
