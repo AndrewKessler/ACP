@@ -120,8 +120,8 @@ def _require_text(claims: Mapping[str, Any], key: str, max_length: int = 256) ->
     value = claims[key]
     if not isinstance(value, str) or not value or len(value) > max_length:
         raise ValueError(f"grant field {key} must be a non-empty string of at most {max_length} characters")
-    if value != value.strip():
-        raise ValueError(f"grant field {key} must not contain surrounding whitespace")
+    if not all(0x21 <= ord(char) <= 0x7E for char in value):
+        raise ValueError(f"grant field {key} must use visible ASCII without spaces")
     return value
 
 
@@ -200,7 +200,12 @@ def verify_authorization_grant(
     current_time = int(time.time()) if now is None else now
     if type(current_time) is not int:
         raise ValueError("now must be an integer timestamp")
-    if max_lifetime_seconds <= 0 or clock_skew_seconds < 0:
+    if (
+        type(max_lifetime_seconds) is not int
+        or type(clock_skew_seconds) is not int
+        or max_lifetime_seconds <= 0
+        or clock_skew_seconds < 0
+    ):
         raise ValueError("invalid grant time policy")
     issued_at = grant["issued_at"]
     expires_at = grant["expires_at"]
