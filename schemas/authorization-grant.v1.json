@@ -13,7 +13,7 @@
   ],
   "properties": {
     "version": { "const": 1 },
-    "issuer": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "issuer": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}$" },
     "grant_id": { "type": "string", "format": "uuid" },
     "nonce": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
     "issued_at": { "type": "integer", "minimum": 0 },
@@ -24,7 +24,7 @@
     "operation": { "type": "string", "minLength": 1, "maxLength": 256 },
     "resource_kind": {
       "type": "string",
-      "enum": ["board.new-post", "board.thread"]
+      "enum": ["board.new-post", "board.parent-post"]
     },
     "resource_id": { "type": "string", "minLength": 1, "maxLength": 256 },
     "audience": { "type": "string", "minLength": 1, "maxLength": 256 },
