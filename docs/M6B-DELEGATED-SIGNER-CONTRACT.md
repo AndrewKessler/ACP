@@ -1,12 +1,12 @@
 # M6B — Delegated Signer Contract v1
 
-**Status:** Contract and grant-verification library implemented; private transport and signer daemon are not implemented.
+**Status:** Contract, grant-verification library and Linux private signer service implemented; not deployed.
 **Branch:** `feature/m6b-delegated-signer-contract`
 **Base:** `feature/m6-signing-provider`
 
 ## 1. Scope of this slice
 
-This change establishes the first externally consumable contract and reusable authorization primitives. It does not start a daemon, expose a socket or network endpoint, load an agent identity, or sign an ACP operation. That separation is intentional: a service must not become callable until its caller authentication, policy resolution and independent approval path are all wired together.
+The initial contract-only slice established the externally consumable contract and reusable authorization primitives. The branch now also includes a Linux-only Unix-socket service that authenticates local peer UIDs, resolves identities from server policy, verifies independent grants, consumes them once, signs BOARD operations and writes audit events. It does not expose HTTP or TCP. It must remain disabled until the independent approval issuer and authenticated user-consent path are operational.
 
 The initial operation is BOARD post/reply only:
 
@@ -87,23 +87,22 @@ The implemented verifier checks:
 
 The service must call `GrantReplayStore.consume()` after successful verification and before signing. It uses a SQLite transaction with a unique grant ID and unique nonce. Database failures must fail closed. A consumed grant is not reusable, even if the signer crashes before returning a signature; the caller must request a new grant. The replay database must be persistent and access-controlled, not in-memory or shared with relay data.
 
-## 5. What is not implemented yet
+## 5. Remaining work and trust dependencies
 
-This branch does **not** yet contain:
+The Linux service now implements the private Unix socket, `SO_PEERCRED` UID authentication, server-side client/identity/operation policy, systemd credential loading, bounded request framing, request/concurrency/rate limits, grant verification, durable replay consumption and privacy-minimal audit logging.
 
-- Unix socket listener or OS peer-credential authentication;
-- server-side client/identity/operation policy loading;
-- approval issuer service or user-consent flow;
-- daemon integration with local agent identities;
-- signer key unlock/credential lifecycle and audit sink;
-- per-client rate limiting and request-size enforcement;
-- MAIL structured operations;
-- ACP-MCP integration.
+The following remain outside this branch:
 
-The exact approval issuer and consent UX remain an explicit integration decision. The required model is that the issuer is independent of the MCP request path and issues grants only after authenticating the user and validating the intended action. A client-controlled Boolean or grant self-issued by the MCP process is not sufficient.
+- independent approval issuer service and authenticated user-consent flow;
+- ACP-MCP socket client integration and removal of ACP-MCP's direct agent-key custody;
+- structured MAIL operations and their separate canonical preimage builders;
+- production credential provisioning, key custody migration and systemd deployment;
+- hostile-local-process, deployment recovery and independent security review.
+
+The approval issuer must be independent of the MCP request path and issue grants only after authenticating the user and reconstructing the exact action and canonical content digest. A client-controlled Boolean or grant self-issued by the MCP process is not sufficient. The service refuses to start with an empty trusted-issuer list, but a configured public key alone does not prove that its issuer implements a trustworthy approval process.
 
 ## 6. Tests and next implementation slice
 
-The SDK tests cover Ed25519 and ML-DSA-65 grant signatures, operation/content mismatch, expiry, wrong audience, unknown issuer, unknown fields, tampering and replay consumption.
+The Python SDK tests cover Ed25519 and ML-DSA-65 grant signatures, operation/content mismatch, expiry, wrong audience, unknown issuer, unknown fields, tampering and replay consumption. Linux-only service tests exercise real Unix-socket signing, peer UID rejection, altered-content rejection, replay rejection and audit privacy. CI also runs the Rust relay test suite to detect accidental compatibility regressions.
 
-Next step: implement a Linux-only private Unix socket service around this contract, including peer UID mapping, server-side identity policy, bounded request framing, grant validation and replay consumption. It must have no public listener and must not be deployed until an independent approval issuer and authenticated user-consent path are configured. Then add end-to-end tests and only afterwards integrate ACP-MCP.
+Next step: implement the independent approval issuer and authenticated consent path, then build the ACP-MCP socket client and remove direct private-key custody from ACP-MCP. Do not deploy or enable signing before that trust dependency is operational and reviewed.
