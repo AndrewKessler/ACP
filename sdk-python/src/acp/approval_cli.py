@@ -121,9 +121,13 @@ def main() -> None:
         request = _read_json_object(args.request, max_bytes=32_768)
         preview = approval_preview(request, profile)
         _show_preview(preview)
-        confirmation = input(
-            "Type APPROVE to sign this exact operation (anything else cancels): "
+        print(
+            "Type APPROVE to sign this exact operation (anything else cancels): ",
+            end="",
+            file=sys.stderr,
+            flush=True,
         )
+        confirmation = input()
         if confirmation != "APPROVE":
             raise ApprovalError("approval cancelled; no grant was issued")
 
