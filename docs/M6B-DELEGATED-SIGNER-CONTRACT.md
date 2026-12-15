@@ -70,7 +70,7 @@ The grant contains:
 
 The signed message is:
 
-`ACP-SIGNER-AUTH-GRANT\0v1` followed by UTF-8 JSON of all grant properties except `signature`, serialized with sorted keys, compact separators `(",", ":")`, Unicode emitted directly (not ASCII escaped), and no non-finite numbers. The Python implementation is the reference encoder.
+`ACP-SIGNER-AUTH-GRANT\0v1` followed by UTF-8 JSON of all grant properties except `signature`, serialized with sorted keys, compact separators `(",", ":")`, and no non-finite numbers. All v1 claim strings are visible ASCII, which avoids cross-language Unicode normalization and escaping ambiguities. The Python implementation is the reference encoder.
 
 The v1 schema rejects unknown or missing fields. Grant identifiers and claims are constrained to visible ASCII; user_id is an opaque authenticated principal identifier, not a display name. The BOARD topic and body remain Unicode and are bound indirectly through the digest of the exact canonical ACP preimage. Implementations must not normalize or rewrite those payload strings before canonicalization. The issuer must calculate the digest itself from the approved structured action; it must not simply endorse a caller-supplied hash.
 
