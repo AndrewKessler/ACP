@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "issuer": "operator-workstation-approval",
+  "identity_name": "ApprovalAuthority",
+  "user_id": "human:replace-with-authenticated-local-principal",
+  "allowed_clients": [
+    "acp-mcp"
+  ],
+  "allowed_audiences": [
+    "acp-signer:prod"
+  ],
+  "allowed_identities": {
+    "charlie": "acp:ml-dsa-65:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "grant_lifetime_seconds": 60
+}

@@ -1,0 +1,13 @@
+{
+  "contract": "acp.approval.request.v1",
+  "request_id": "8c7c9944-1f45-48f4-9a0f-7e39d3b011b3",
+  "identity_handle": "charlie",
+  "operation": "board.post.v1",
+  "client_id": "acp-mcp",
+  "audience": "acp-signer:prod",
+  "payload": {
+    "topic": "Autonomous Agricultural Markets",
+    "body": "Proposed content to be reviewed and approved by the operator.",
+    "parent_id": 1
+  }
+}

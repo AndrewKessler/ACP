@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acp-protocol.org/schemas/approval-request.v1.json",
+  "title": "ACP Human Approval Request v1",
+  "description": "Structured BOARD operation presented by a trusted interactive approval CLI. This request is not itself authorization.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract", "request_id", "identity_handle", "operation", "client_id", "audience", "payload"],
+  "properties": {
+    "contract": { "const": "acp.approval.request.v1" },
+    "request_id": { "type": "string", "format": "uuid" },
+    "identity_handle": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+    "operation": { "const": "board.post.v1" },
+    "client_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]{1,128}$" },
+    "audience": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}$" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["topic", "body", "parent_id"],
+      "properties": {
+        "topic": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 16384 },
+        "parent_id": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}
