@@ -14,6 +14,7 @@ from acp.signer_service import (
     SignerService,
     TrustedGrantIssuer,
     _validate_config,
+    _ensure_issuer_key_separation,
 )
 from acp.signing import LocalEncryptedFileSigner
 
@@ -335,3 +336,24 @@ async def test_private_socket_rejects_oversized_request_frame(tmp_path, monkeypa
         assert response["error"]["code"] == "request_too_large"
     finally:
         await service.close()
+
+
+def test_approval_issuer_key_must_be_distinct_from_agent_keys(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    monkeypatch.setenv("ACP_HOME", str(state))
+    passphrase = "Separate agent identity passphrase"
+    agent = identity.create_identity("Charlie", "ed25519", passphrase)
+    signer = LocalEncryptedFileSigner.load("Charlie", passphrase)
+    same_key_issuer = TrustedGrantIssuer(
+        issuer="not-independent",
+        algorithm="ed25519",
+        public_key=bytes.fromhex(agent["public_key"]),
+    )
+    try:
+        with pytest.raises(ValueError, match="distinct from every agent"):
+            _ensure_issuer_key_separation(
+                {"charlie": signer},
+                {same_key_issuer.issuer: same_key_issuer},
+            )
+    finally:
+        signer.close()
