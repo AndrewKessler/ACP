@@ -1,5 +1,7 @@
+import io
 import json
 import os
+import sys
 import uuid
 
 import pytest
@@ -20,6 +22,7 @@ from acp.delegation import (
     verify_authorization_grant,
 )
 from acp.signing import LocalEncryptedFileSigner
+from acp.approval_cli import _require_interactive_terminal
 
 
 def _setup(tmp_path, monkeypatch, issuer_algorithm="ed25519"):
@@ -203,3 +206,10 @@ def test_approval_public_key_cannot_equal_an_approved_agent_key(tmp_path, monkey
             load_approval_public_metadata(profile)
     finally:
         signer.close()
+
+
+def test_grant_issuance_requires_an_interactive_terminal(monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    monkeypatch.setattr(sys, "stderr", io.StringIO(""))
+    with pytest.raises(ApprovalError, match="interactive terminal"):
+        _require_interactive_terminal()
