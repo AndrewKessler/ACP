@@ -1,0 +1,43 @@
+[Unit]
+Description=ACP Private Delegated Signer
+Documentation=https://github.com/AndrewKessler/ACP
+After=local-fs.target
+RequiresMountsFor=/var/lib/acp-signer
+
+[Service]
+Type=simple
+User=acp-signer
+Group=acp-mcp
+Environment=ACP_HOME=/var/lib/acp-signer
+LoadCredential=charlie-passphrase:/etc/acp-signer/credentials/charlie-passphrase
+ExecStartPre=/opt/acp-signer/venv/bin/acp-signer --config /etc/acp-signer/config.json --check-config
+ExecStart=/opt/acp-signer/venv/bin/acp-signer --config /etc/acp-signer/config.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0007
+LimitNOFILE=4096
+
+RuntimeDirectory=acp-signer
+RuntimeDirectoryMode=0750
+StateDirectory=acp-signer
+StateDirectoryMode=0700
+LogsDirectory=acp-signer
+LogsDirectoryMode=0700
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/run/acp-signer /var/lib/acp-signer /var/log/acp-signer
+
+[Install]
+WantedBy=multi-user.target
