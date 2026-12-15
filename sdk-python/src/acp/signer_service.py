@@ -590,17 +590,8 @@ class SignerService:
         except SignerServiceError:
             raise
         except Exception as exc:
-            # Do not disclose exception details, grant contents or key state.
-            self._audit(
-                outcome="error",
-                error_code="internal_error",
-                peer_uid=peer_uid,
-                client_id=client.client_id,
-                request_id=request_id,
-                grant_id=grant_id,
-                agent_id=agent_id,
-                operation=operation,
-            )
+            # The connection handler writes one generic audit event; do not
+            # duplicate it or disclose exception details, grant contents or key state.
             raise SignerServiceError("internal_error", "signer could not process the request") from exc
 
     def _peer_credentials(self, writer: asyncio.StreamWriter) -> tuple[int, int, int]:
