@@ -145,6 +145,16 @@ def test_replay_store_consumes_grant_and_nonce_once(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="already been consumed"):
         store.consume(verified, now=1_700_000_031)
 
+    # A different grant ID cannot reuse the already consumed nonce.
+    nonce_reuse = VerifiedGrant(
+        issuer=verified.issuer, grant_id=str(uuid.uuid4()), nonce=verified.nonce,
+        expires_at=verified.expires_at, client_id=verified.client_id,
+        user_id=verified.user_id, agent_id=verified.agent_id,
+        operation=verified.operation,
+    )
+    with pytest.raises(ValueError, match="already been consumed"):
+        store.consume(nonce_reuse, now=1_700_000_032)
+
 
 def test_content_digest_requires_exact_nonempty_canonical_bytes():
     assert canonical_content_sha256(b"canonical ACP signing bytes") == (
