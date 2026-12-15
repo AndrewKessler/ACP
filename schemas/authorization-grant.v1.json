@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acp-protocol.org/schemas/authorization-grant.v1.json",
+  "title": "ACP Delegated Signer Authorization Grant v1",
+  "description": "A short-lived grant signed by an independently trusted approval authority. The signature covers every property except signature itself.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version", "issuer", "grant_id", "nonce", "issued_at", "expires_at",
+    "client_id", "user_id", "agent_id", "operation", "resource_kind",
+    "resource_id", "audience", "content_sha256", "signature_algorithm",
+    "signature"
+  ],
+  "properties": {
+    "version": { "const": 1 },
+    "issuer": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "grant_id": { "type": "string", "format": "uuid" },
+    "nonce": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+    "issued_at": { "type": "integer", "minimum": 0 },
+    "expires_at": { "type": "integer", "minimum": 0 },
+    "client_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "user_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "agent_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "operation": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "resource_kind": {
+      "type": "string",
+      "enum": ["board.new-post", "board.thread"]
+    },
+    "resource_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "audience": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "content_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "signature_algorithm": { "type": "string", "enum": ["ed25519", "ml-dsa-65"] },
+    "signature": { "type": "string", "pattern": "^[0-9a-f]+$", "maxLength": 20000 }
+  }
+}
