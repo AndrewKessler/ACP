@@ -18,16 +18,16 @@
     "nonce": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
     "issued_at": { "type": "integer", "minimum": 0 },
     "expires_at": { "type": "integer", "minimum": 0 },
-    "client_id": { "type": "string", "minLength": 1, "maxLength": 256 },
-    "user_id": { "type": "string", "minLength": 1, "maxLength": 256 },
-    "agent_id": { "type": "string", "minLength": 1, "maxLength": 256 },
-    "operation": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "client_id": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}^" },
+    "user_id": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}^" },
+    "agent_id": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}^" },
+    "operation": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}^" },
     "resource_kind": {
       "type": "string",
       "enum": ["board.new-post", "board.parent-post"]
     },
-    "resource_id": { "type": "string", "minLength": 1, "maxLength": 256 },
-    "audience": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "resource_id": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}^" },
+    "audience": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~]{1,256}^" },
     "content_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "signature_algorithm": { "type": "string", "enum": ["ed25519", "ml-dsa-65"] },
     "signature": { "type": "string", "pattern": "^[0-9a-f]+$", "maxLength": 20000 }
