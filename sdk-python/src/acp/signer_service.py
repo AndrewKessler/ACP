@@ -169,7 +169,7 @@ def _read_credential(name: str) -> str:
         or path.is_symlink()
         or not path.is_file()
     ):
-        raise RuntimeError(f"required systemd credential is unavailable: {name")
+        raise RuntimeError(f"required systemd credential is unavailable: {name}")
     if path.stat().st_size > 4096:
         raise RuntimeError(f"systemd credential is too large: {name}")
     value = path.read_text(encoding="utf-8")
