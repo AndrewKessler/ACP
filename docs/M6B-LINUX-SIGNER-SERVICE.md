@@ -30,7 +30,7 @@ A peer UID is the security principal. Do not run the signer and an authorized cl
 - Request, payload, concurrency, timeout and per-client rate limits.
 - Strict BOARD payload validation matching the relay's 128-byte topic and 16,384-byte body limits.
 - Server-side canonical signing bytes and exact digest verification.
-- Independent issuer signature verification using Ed25519 or ML-DSA-65.
+- Independent issuer signature verification using Ed25519 or ML-DSA-65; startup rejects an issuer public key identical to any configured agent signing key.
 - Maximum grant lifetime 120 seconds by default, with five seconds clock skew.
 - Durable single-use grant ID and nonce storage; SQLite errors fail closed.
 - Agent passphrases read only from systemd credentials, not command-line arguments or ordinary environment variables.
