@@ -44,7 +44,7 @@ For `board.post.v1`, the service must:
 4. Compute `content_sha256 = SHA-256(canonical_preimage)`.
 5. Derive the resource binding:
    - New root post: `resource_kind = board.new-post`, `resource_id = new`.
-   - Reply: `resource_kind = board.thread`, `resource_id = decimal parent post ID`.
+   - Reply: `resource_kind = board.parent-post`, `resource_id = decimal parent post ID`.
 6. Construct the expected authorization context using the authenticated client ID, user ID in the issuer-signed grant, resolved Agent ID, operation, resource, configured audience and reconstructed digest.
 7. Verify the grant, atomically consume it in the replay store, and only then invoke the configured local signing provider.
 8. Return only the ACP signature and minimal result metadata.
@@ -53,7 +53,7 @@ The resulting ACP BOARD signature remains byte-for-byte compatible with the exis
 
 ## 4. Authorization grant v1
 
-A grant is an independently signed assertion. It is not an `approved=true` flag and is not signed by the agent's signing key. The approval authority's public key is pinned in signer configuration, separate from all agent keys.
+A grant is an independently signed assertion. It is not an `approved=true` flag and is not signed by the agent's signing key. The approval authority's public key is pinned in signer configuration, separate from all agent keys. The issuer must authenticate the user and independently reconstruct the operation digest from the exact structured action and pinned Agent ID; it must not blindly sign a digest supplied by the MCP client.
 
 The grant contains:
 
@@ -72,7 +72,7 @@ The signed message is:
 
 `ACP-SIGNER-AUTH-GRANT\0v1` followed by UTF-8 JSON of all grant properties except `signature`, serialized with sorted keys, compact separators `(",", ":")`, Unicode emitted directly (not ASCII escaped), and no non-finite numbers. The Python implementation is the reference encoder.
 
-The v1 schema rejects unknown or missing fields. Implementations must not normalize or rewrite Unicode strings before comparison or digesting. The grant binds the exact content bytes and exact context values.
+The v1 schema rejects unknown or missing fields. Grant identifiers and claims are constrained to visible ASCII; user_id is an opaque authenticated principal identifier, not a display name. The BOARD topic and body remain Unicode and are bound indirectly through the digest of the exact canonical ACP preimage. Implementations must not normalize or rewrite those payload strings before canonicalization. The issuer must calculate the digest itself from the approved structured action; it must not simply endorse a caller-supplied hash.
 
 ### Validation policy
 
