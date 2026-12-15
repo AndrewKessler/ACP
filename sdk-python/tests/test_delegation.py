@@ -39,7 +39,7 @@ def _signed_grant(algorithm="ed25519"):
     grant = dict(claims)
     grant["signature"] = identity.sign_message(
         algorithm, issuer_secret,
-        authorization_grant_signing_bytes(claims | {"signature": "00"}),
+        authorization_grant_signing_bytes(claims),
     ).hex()
     trusted = TrustedGrantIssuer(
         issuer="test-approval-authority",
@@ -131,7 +131,8 @@ def test_grant_rejects_tampering_and_unknown_fields(tmp_path, monkeypatch):
         )
 
 
-def test_replay_store_consumes_grant_and_nonce_once(tmp_path):
+def test_replay_store_consumes_grant_and_nonce_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACP_HOME", str(tmp_path))
     grant, _, _ = _signed_grant()
     verified = VerifiedGrant(
         issuer=grant["issuer"], grant_id=grant["grant_id"], nonce=grant["nonce"],
