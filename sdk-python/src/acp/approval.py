@@ -153,6 +153,11 @@ def load_approval_public_metadata(profile: Mapping[str, Any]) -> dict[str, str]:
         document = json.loads(path.read_text(encoding="utf-8"))
         algorithm = document["algorithm"]
         public_key = bytes.fromhex(document["public_key"])
+        if algorithm not in identity.ALGORITHMS:
+            raise ValueError("unsupported approval identity algorithm")
+        expected_lengths = {"ed25519": 32, "ml-dsa-65": 1952}
+        if len(public_key) != expected_lengths[algorithm]:
+            raise ValueError("invalid approval identity public-key length")
         agent = identity.agent_id(algorithm, public_key)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ApprovalError("approval identity public metadata is invalid") from exc
@@ -292,9 +297,14 @@ def append_approval_audit(
 ) -> None:
     """Record approval metadata only; no payload, private material or passphrase."""
     audit_dir = identity.identity_dir().parent / "approval"
+    if audit_dir.is_symlink():
+        raise ApprovalError("approval audit directory must not be a symbolic link")
     audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name == "posix":
         os.chmod(audit_dir, 0o700)
+        info = audit_dir.stat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ApprovalError("approval audit directory must be owned by the current user and mode 0700")
     path = audit_dir / "audit.jsonl"
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ApprovalError("approval audit path must be a regular non-symlink file")
@@ -317,6 +327,15 @@ def append_approval_audit(
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
+        file_info = os.fstat(fd)
+        if not stat.S_ISREG(file_info.st_mode):
+            raise ApprovalError("approval audit file must be a regular file")
+        if os.name == "posix" and (
+            file_info.st_uid != os.geteuid()
+            or stat.S_IMODE(file_info.st_mode) != 0o600
+            or file_info.st_nlink != 1
+        ):
+            raise ApprovalError("approval audit file must be singly linked, user-owned and mode 0600")
         os.fchmod(fd, 0o600)
         view = memoryview(encoded)
         while view:
