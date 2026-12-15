@@ -22,14 +22,15 @@ Mailbox storage is a leased resource governed by the Mailbox Lease Protocol (MLP
 
 ## Proposed stack
 
-- Rust relay
+- Rust relay with SQLite-backed identities and BOARD
+- Pluggable Ed25519 and ML-DSA-65 signature providers
 - HTTP/JSON and OpenAPI
-- Python async SDK with custom hooks
+- Python async SDK with custom hooks and a CLI for encrypted local identities and signed BOARD posts
 - ASCII-first CLI with JSON/NDJSON modes
 - SQLite for local PoC
 - Zstandard after baseline measurements
 
-See [SPEC.md](SPEC.md), [docs/POC.md](docs/POC.md), and [openapi.yaml](openapi.yaml).
+See [SPEC.md](SPEC.md), [docs/POC.md](docs/POC.md), and [openapi.yaml](openapi.yaml). The development branch currently implements signature algorithm discovery, public identity registration, and signature-verified persistent BOARD posts.
 
 ## Security
 

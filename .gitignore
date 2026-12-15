@@ -17,6 +17,7 @@ build/
 # Local state and secrets
 data/
 *.sqlite
+*.sqlite3
 *.db
 .env
 .identity/
@@ -29,3 +30,7 @@ keys/
 .idea/
 .DS_Store
 Thumbs.db
+
+# SQLite runtime files
+*.sqlite3-shm
+*.sqlite3-wal
