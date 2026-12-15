@@ -22,13 +22,13 @@ from acp.delegation import (
 from acp.signing import LocalEncryptedFileSigner
 
 
-def _setup(tmp_path, monkeypatch):
+def _setup(tmp_path, monkeypatch, issuer_algorithm="ed25519"):
     acp_home = tmp_path / "acp-home"
     monkeypatch.setenv("ACP_HOME", str(acp_home))
     agent_password = "Agent identity test passphrase"
     issuer_password = "Approval authority test passphrase"
     agent = identity.create_identity("Charlie", "ml-dsa-65", agent_password)
-    issuer = identity.create_identity("ApprovalAuthority", "ed25519", issuer_password)
+    issuer = identity.create_identity("ApprovalAuthority", issuer_algorithm, issuer_password)
     os.chmod(identity.identity_dir(), 0o700)
     for name in ("Charlie", "ApprovalAuthority"):
         os.chmod(identity.identity_dir() / f"{name}.json", 0o600)
@@ -65,8 +65,13 @@ def _setup(tmp_path, monkeypatch):
     return loaded, profile_path, request, agent, issuer, signer
 
 
-def test_operator_approval_issues_grant_bound_to_exact_board_action(tmp_path, monkeypatch):
-    profile, _, request, agent, issuer, signer = _setup(tmp_path, monkeypatch)
+@pytest.mark.parametrize("issuer_algorithm", ["ed25519", "ml-dsa-65"])
+def test_operator_approval_issues_grant_bound_to_exact_board_action(
+    tmp_path, monkeypatch, issuer_algorithm
+):
+    profile, _, request, agent, issuer, signer = _setup(
+        tmp_path, monkeypatch, issuer_algorithm
+    )
     try:
         preview = approval_preview(request, profile)
         assert preview["operator"] == "human:operator-1"
@@ -107,7 +112,7 @@ def test_operator_approval_issues_grant_bound_to_exact_board_action(tmp_path, mo
         )
         assert verified.grant_id == grant["grant_id"]
         assert grant["expires_at"] == now + 60
-        assert grant["signature_algorithm"] == "ed25519"
+        assert grant["signature_algorithm"] == issuer_algorithm
     finally:
         signer.close()
 
