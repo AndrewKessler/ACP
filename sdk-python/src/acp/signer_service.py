@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import grp
+try:
+    import grp
+except ImportError:  # The SDK remains importable on non-Linux clients.
+    grp = None  # type: ignore[assignment]
 import json
 import os
 import re
@@ -161,8 +164,12 @@ def _read_credential(name: str) -> str:
     if not directory:
         raise RuntimeError("CREDENTIALS_DIRECTORY is not set; refusing to read secrets from environment")
     path = Path(directory) / name
-    if path.parent.resolve() != Path(directory).resolve() or not path.is_file():
-        raise RuntimeError(f"required systemd credential is unavailable: {name}")
+    if (
+        path.parent.resolve() != Path(directory).resolve()
+        or path.is_symlink()
+        or not path.is_file()
+    ):
+        raise RuntimeError(f"required systemd credential is unavailable: {name")
     if path.stat().st_size > 4096:
         raise RuntimeError(f"systemd credential is too large: {name}")
     value = path.read_text(encoding="utf-8")
@@ -349,6 +356,32 @@ class SignerService:
         signers: dict[str, LocalEncryptedFileSigner] = {}
         try:
             for handle, policy in config["_identities"].items():
+                identity_directory = identity.identity_dir()
+                try:
+                    directory_info = identity_directory.lstat()
+                except FileNotFoundError as exc:
+                    raise RuntimeError("signer identity directory is unavailable") from exc
+                if (
+                    not stat.S_ISDIR(directory_info.st_mode)
+                    or identity_directory.is_symlink()
+                    or directory_info.st_uid != os.geteuid()
+                    or stat.S_IMODE(directory_info.st_mode) & 0o077
+                ):
+                    raise RuntimeError("signer identity directory must be owned by the service UID and inaccessible to group/other")
+
+                identity_path = identity_directory / f"{policy.identity_name}.json"
+                try:
+                    identity_info = identity_path.lstat()
+                except FileNotFoundError as exc:
+                    raise RuntimeError(f"configured identity file is unavailable: {handle}") from exc
+                if (
+                    not stat.S_ISREG(identity_info.st_mode)
+                    or identity_path.is_symlink()
+                    or identity_info.st_uid != os.geteuid()
+                    or stat.S_IMODE(identity_info.st_mode) & 0o077
+                ):
+                    raise RuntimeError(f"identity file for {handle} must be service-owned and mode 0600")
+
                 passphrase = _read_credential(policy.passphrase_credential)
                 signer = LocalEncryptedFileSigner.load(policy.identity_name, passphrase)
                 if signer.identity.agent_id != policy.agent_id:
@@ -422,6 +455,8 @@ class SignerService:
                 raise SignerServiceError("forbidden", "identity handle is not configured")
             if handle not in client.identity_handles:
                 raise SignerServiceError("forbidden", "client is not permitted to use this identity")
+            if not isinstance(operation, str):
+                raise SignerServiceError("invalid_request", "operation must be a string")
             if operation not in client.operations:
                 raise SignerServiceError("forbidden", "client is not permitted to use this operation")
             if operation != SUPPORTED_OPERATION:
@@ -656,6 +691,8 @@ class SignerService:
         try:
             group_name = self.config["socket_group"]
             if group_name:
+                if grp is None:
+                    raise RuntimeError("socket group lookup is only supported on Linux")
                 gid = grp.getgrnam(group_name).gr_gid
                 os.chown(self.socket_path, -1, gid)
             os.chmod(self.socket_path, self.config["_socket_mode_int"])
