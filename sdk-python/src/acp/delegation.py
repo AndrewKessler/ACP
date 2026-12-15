@@ -98,8 +98,8 @@ def authorization_grant_signing_bytes(grant: Mapping[str, Any]) -> bytes:
     The signature field is excluded. Unknown or missing fields are rejected so
     different implementations cannot silently sign different claim sets.
     """
-    if not isinstance(grant, Mapping) or set(grant) != _GRANT_KEYS:
-        raise ValueError("grant must contain exactly the v1 claims and signature")
+    if not isinstance(grant, Mapping) or set(grant) not in (_CLAIM_KEYS, _GRANT_KEYS):
+        raise ValueError("grant claims must contain exactly the v1 claim fields")
     claims = {key: grant[key] for key in _CLAIM_KEYS}
     _validate_claim_shapes(claims)
     try:
@@ -252,8 +252,9 @@ class GrantReplayStore:
 
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = str(database_path)
-        if self.database_path != ":memory:":
-            Path(self.database_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        if self.database_path == ":memory:":
+            raise ValueError("replay protection requires a persistent file-backed database")
+        Path(self.database_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
