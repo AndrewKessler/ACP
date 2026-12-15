@@ -336,7 +336,11 @@ def append_approval_audit(
             or file_info.st_nlink != 1
         ):
             raise ApprovalError("approval audit file must be singly linked, user-owned and mode 0600")
-        os.fchmod(fd, 0o600)
+        # POSIX file descriptors support fchmod. On Windows, os.open's
+        # mode argument does not establish a POSIX mode; the audit file
+        # inherits the ACL of the private %USERPROFILE%\\.acp directory.
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
         view = memoryview(encoded)
         while view:
             count = os.write(fd, view)
