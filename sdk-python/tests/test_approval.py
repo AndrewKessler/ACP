@@ -71,7 +71,7 @@ def test_operator_approval_issues_grant_bound_to_exact_board_action(tmp_path, mo
         preview = approval_preview(request, profile)
         assert preview["operator"] == "human:operator-1"
         assert preview["client"] == "acp-mcp"
-        assert preview["target"] == "reply to post #42"
+        assert preview["resource"] == "reply to post #42"
         assert "Approve the exact BOARD post." in preview["body_json"]
 
         now = 1_800_000_000
