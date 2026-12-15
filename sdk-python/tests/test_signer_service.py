@@ -18,7 +18,10 @@ from acp.signer_service import (
 from acp.signing import LocalEncryptedFileSigner
 
 
-def _build_service(tmp_path, monkeypatch, *, client_uid=None, max_request_bytes=65536):
+def _build_service(
+    tmp_path, monkeypatch, *, client_uid=None, max_request_bytes=65536,
+    rate_limit_per_minute=30,
+):
     state = tmp_path / "state"
     monkeypatch.setenv("ACP_HOME", str(state))
     agent_passphrase = "Charlie agent test passphrase"
@@ -54,7 +57,7 @@ def _build_service(tmp_path, monkeypatch, *, client_uid=None, max_request_bytes=
         "max_request_bytes": max_request_bytes,
         "request_timeout_seconds": 3,
         "max_concurrent_requests": 4,
-        "rate_limit_per_minute": 30,
+        "rate_limit_per_minute": rate_limit_per_minute,
         "identities": {
             "charlie": {
                 "identity_name": "Charlie",
@@ -268,3 +271,67 @@ def test_signer_config_rejects_world_accessible_socket_modes(tmp_path):
     }
     with pytest.raises(ValueError, match="socket_mode must be 0600 or 0660"):
         _validate_config(config)
+
+
+@pytest.mark.anyio
+async def test_private_socket_supports_root_posts_and_enforces_rate_limit(tmp_path, monkeypatch):
+    if not hasattr(__import__("socket"), "SO_PEERCRED"):
+        pytest.skip("Linux SO_PEERCRED is required")
+    service, agent, issuer, issuer_secret, trusted = _build_service(
+        tmp_path, monkeypatch, rate_limit_per_minute=1
+    )
+    issuer_document = {"issuer": trusted.issuer, "algorithm": trusted.algorithm}
+    request = _request(
+        agent, issuer_document, issuer_secret,
+        topic="New market", body="A new root post.", parent_id=None,
+    )
+
+    await service.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(service.socket_path))
+        writer.write(json.dumps(request).encode("utf-8") + b"\n")
+        await writer.drain()
+        response = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        preimage = identity.board_signing_bytes(
+            agent["agent_id"], "New market", "A new root post.", None
+        )
+        assert identity.verify_message(
+            "ed25519", bytes.fromhex(agent["public_key"]),
+            preimage, bytes.fromhex(response["signature"]),
+        )
+
+        second_request = _request(
+            agent, issuer_document, issuer_secret,
+            topic="New market", body="Another post.", parent_id=None,
+        )
+        reader, writer = await asyncio.open_unix_connection(str(service.socket_path))
+        writer.write(json.dumps(second_request).encode("utf-8") + b"\n")
+        await writer.drain()
+        limited = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        assert limited["error"]["code"] == "rate_limited"
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_private_socket_rejects_oversized_request_frame(tmp_path, monkeypatch):
+    if not hasattr(__import__("socket"), "SO_PEERCRED"):
+        pytest.skip("Linux SO_PEERCRED is required")
+    service, _, _, _, _ = _build_service(
+        tmp_path, monkeypatch, max_request_bytes=1024
+    )
+    await service.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(service.socket_path))
+        writer.write(b'{"oversized":"' + b"x" * 1100 + b'"}\n')
+        await writer.drain()
+        response = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        assert response["error"]["code"] == "request_too_large"
+    finally:
+        await service.close()
