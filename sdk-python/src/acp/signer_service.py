@@ -366,6 +366,7 @@ class SignerService:
         self._buckets: dict[int, TokenBucket] = {}
         self._server: asyncio.AbstractServer | None = None
         self._socket_identity: tuple[int, int] | None = None
+        self._client_tasks: set[asyncio.Task[Any]] = set()
 
     @classmethod
     def load(cls, config_path: str | Path) -> "SignerService":
@@ -619,6 +620,9 @@ class SignerService:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
         peer_uid: int | None = None
         client: ClientPolicy | None = None
         try:
@@ -686,6 +690,8 @@ class SignerService:
                 await writer.wait_closed()
             except (ConnectionError, OSError):
                 pass
+            if task is not None:
+                self._client_tasks.discard(task)
 
     async def start(self) -> None:
         if sys.platform != "linux":
@@ -741,6 +747,10 @@ class SignerService:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        current = asyncio.current_task()
+        active = [task for task in self._client_tasks if task is not current]
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
         if self._socket_identity is not None:
             try:
                 info = self.socket_path.lstat()
