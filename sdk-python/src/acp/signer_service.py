@@ -331,6 +331,19 @@ def _validate_config(config: Any) -> dict[str, Any]:
     return result
 
 
+def _ensure_issuer_key_separation(
+    signers: Mapping[str, LocalEncryptedFileSigner],
+    issuers: Mapping[str, TrustedGrantIssuer],
+) -> None:
+    agent_keys = {
+        (signer.identity.algorithm, signer.identity.public_key)
+        for signer in signers.values()
+    }
+    for issuer in issuers.values():
+        if (issuer.algorithm, issuer.public_key) in agent_keys:
+            raise ValueError("approval issuer key must be distinct from every agent signing key")
+
+
 class SignerService:
     def __init__(
         self,
@@ -410,6 +423,7 @@ class SignerService:
                     signer.close()
                     raise ValueError(f"configured Agent ID does not match identity handle {handle}")
                 signers[handle] = signer
+            _ensure_issuer_key_separation(signers, config["_issuers"])
             replay_store = GrantReplayStore(config["replay_database"])
             audit_log = AuditLog(config["audit_log"])
             return cls(
