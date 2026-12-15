@@ -85,6 +85,7 @@ Example setup outline on Ubuntu (adapt usernames and IDs after inspecting the ho
 sudo groupadd --system acp-mcp
 sudo useradd --system --home-dir /var/lib/acp-signer --shell /usr/sbin/nologin acp-signer
 sudo usermod -aG acp-mcp acpadmin
+# Restart ACP-MCP after changing group membership so its process receives the new group.
 sudo install -d -o root -g acp-mcp -m 0750 /etc/acp-signer
 sudo install -d -o root -g root -m 0700 /etc/acp-signer/credentials
 sudo install -d -o acp-signer -g acp-signer -m 0700 /var/lib/acp-signer/identities
