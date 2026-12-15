@@ -93,13 +93,13 @@ The Linux service now implements the private Unix socket, `SO_PEERCRED` UID auth
 
 The following remain outside this branch:
 
-- independent approval issuer service and authenticated user-consent flow;
+- operational rollout of the workstation-side independent approval CLI and its local operator profile;
 - ACP-MCP socket client integration and removal of ACP-MCP's direct agent-key custody;
 - structured MAIL operations and their separate canonical preimage builders;
 - production credential provisioning, key custody migration and systemd deployment;
 - hostile-local-process, deployment recovery and independent security review.
 
-The approval issuer must be independent of the MCP request path and issue grants only after authenticating the user and reconstructing the exact action and canonical content digest. A client-controlled Boolean or grant self-issued by the MCP process is not sufficient. The service refuses to start with an empty trusted-issuer list, but a configured public key alone does not prove that its issuer implements a trustworthy approval process.
+The approval issuer is a separate encrypted identity on the trusted operator workstation, independent of the MCP request path. The interactive CLI requires the operator to review the exact action, explicitly confirm it, and unlock the approval key. It reconstructs the canonical content digest itself. This initial workflow relies on local OS account security and the approval-key passphrase; it is not enterprise MFA or a remote identity provider. A client-controlled Boolean or grant self-issued by the MCP process is not sufficient. The service refuses to start with an empty trusted-issuer list, but a configured public key alone does not prove that its issuer implements a trustworthy approval process.
 
 ## 6. Tests and next implementation slice
 
