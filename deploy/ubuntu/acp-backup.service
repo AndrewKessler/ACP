@@ -1,0 +1,9 @@
+[Unit]
+Description=Create and verify a WAL-aware ACP SQLite backup
+After=acp-relay.service
+Requires=acp-relay.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/acp/acp-relay.env
+ExecStart=/usr/local/sbin/acp-backup

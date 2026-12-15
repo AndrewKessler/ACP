@@ -22,6 +22,9 @@ const MAX_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 const CLAIM_SECONDS: i64 = 5 * 60;
 const AUTH_WINDOW_SECONDS: i64 = 5 * 60;
 const MAX_PREKEY_BATCH: usize = 100;
+const MAX_AVAILABLE_PREKEYS_PER_MAILBOX: i64 = 1_000;
+const MAX_PENDING_MAIL_BYTES_PER_MAILBOX: i64 = 50 * 1024 * 1024;
+const CLEANUP_BATCH_SIZE: i64 = 500;
 const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
 const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
 const AES_256_GCM_NONCE_BYTES: usize = 12;
@@ -68,6 +71,57 @@ fn signed_action_bytes(domain: &[u8], agent_id: &str, timestamp: i64, nonce: &st
     out
 }
 
+fn enforce_prekey_quota(
+    db: &Connection,
+    agent_id: &str,
+    requested: usize,
+) -> Result<(), (StatusCode, String)> {
+    let current: i64 = db.query_row(
+        "SELECT COUNT(*) FROM mail_prekeys
+         WHERE agent_id = ?1 AND state IN ('AVAILABLE','CLAIMED')",
+        params![agent_id],
+        |row| row.get(0),
+    ).map_err(db_error)?;
+    if current.saturating_add(requested as i64) > MAX_AVAILABLE_PREKEYS_PER_MAILBOX {
+        return Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "mailbox prekey quota reached; consume or expire existing prekeys before publishing more".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn enforce_pending_mail_quota(
+    db: &Connection,
+    recipient_agent_id: &str,
+    incoming_bytes: usize,
+    now: i64,
+) -> Result<(), (StatusCode, String)> {
+    let current: i64 = db.query_row(
+        "SELECT COALESCE(SUM(length(envelope_json)), 0)
+         FROM mail_messages
+         WHERE recipient_agent_id = ?1 AND acked_at IS NULL AND expires_at > ?2",
+        params![recipient_agent_id, now],
+        |row| row.get(0),
+    ).map_err(db_error)?;
+    if current.saturating_add(incoming_bytes as i64) > MAX_PENDING_MAIL_BYTES_PER_MAILBOX {
+        return Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "recipient mailbox storage quota reached".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn db_error(error: rusqlite::Error) -> (StatusCode, String) {
+    if let rusqlite::Error::SqliteFailure(code, _) = &error {
+        if code.code == rusqlite::ErrorCode::DiskFull {
+            return (StatusCode::INSUFFICIENT_STORAGE, "relay database storage limit reached".into());
+        }
+    }
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
 fn enforce_agent_rate_limit(
     db: &Connection,
     agent_id: &str,
@@ -85,13 +139,13 @@ fn enforce_agent_rate_limit(
              END,
              window_start = excluded.window_start",
         params![agent_id, window_start],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
 
     let count: i64 = db.query_row(
         "SELECT request_count FROM mail_agent_rate_limits WHERE agent_id = ?1",
         params![agent_id],
         |row| row.get(0),
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
 
     if count > MAX_AUTHENTICATED_AGENT_REQUESTS_PER_WINDOW {
         return Err((
@@ -124,7 +178,7 @@ fn verify_action(
         "SELECT algorithm, public_key FROM identities WHERE agent_id = ?1",
         params![agent_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(db_error)?
       .ok_or((StatusCode::UNAUTHORIZED, "signing identity is not registered".into()))?;
 
     let public_key = decode_hex(&public_hex, "registered public key")?;
@@ -143,7 +197,7 @@ fn verify_action(
     db.execute(
         "DELETE FROM mail_auth_nonces WHERE expires_at < ?1",
         params![now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     db.execute(
         "INSERT INTO mail_auth_nonces (agent_id, nonce, expires_at) VALUES (?1, ?2, ?3)",
         params![agent_id, nonce.to_lowercase(), now + AUTH_WINDOW_SECONDS * 2],
@@ -177,12 +231,12 @@ fn refresh_mailbox_state(db: &Connection, agent_id: &str, now: i64) -> Result<()
         "UPDATE mailboxes SET state = 'GRACE', updated_at = ?2
          WHERE agent_id = ?1 AND state = 'ACTIVE' AND lease_expires_at <= ?2",
         params![agent_id, now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     db.execute(
         "UPDATE mailboxes SET state = 'SUSPENDED', updated_at = ?2
          WHERE agent_id = ?1 AND state = 'GRACE' AND grace_until <= ?2",
         params![agent_id, now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     Ok(())
 }
 
@@ -193,12 +247,12 @@ fn mailbox_status_row(db: &Connection, agent_id: &str) -> Result<MailboxStatus, 
              FROM mailboxes WHERE agent_id = ?1",
             params![agent_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        ).optional().map_err(db_error)?
          .ok_or((StatusCode::NOT_FOUND, "mailbox not found".into()))?;
     let available_prekeys: i64 = db.query_row(
         "SELECT COUNT(*) FROM mail_prekeys WHERE agent_id = ?1 AND state = 'AVAILABLE'",
         params![agent_id], |row| row.get(0),
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     Ok(MailboxStatus { agent_id: agent_id.into(), state, lease_expires_at, grace_until,
         max_ttl_seconds, created_at, available_prekeys })
 }
@@ -321,7 +375,7 @@ async fn renew_lease(
          WHERE challenge_id = ?1 AND agent_id = ?2",
         params![input.challenge_id, agent_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(db_error)?
      .ok_or((StatusCode::UNAUTHORIZED, "unknown lease challenge".into()))?;
     if stored_request_id != input.request_id {
         return Err((StatusCode::UNAUTHORIZED, "lease request ID does not match its challenge".into()));
@@ -341,7 +395,7 @@ async fn renew_lease(
     refresh_mailbox_state(&db, &agent_id, now)?;
     let state_now: String = db.query_row(
         "SELECT state FROM mailboxes WHERE agent_id = ?1", params![agent_id], |row| row.get(0),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(db_error)?
      .ok_or((StatusCode::NOT_FOUND, "mailbox not found".into()))?;
     if state_now != "ACTIVE" && state_now != "GRACE" {
         return Err((StatusCode::CONFLICT, "mailbox lease cannot be renewed in its current state".into()));
@@ -349,7 +403,7 @@ async fn renew_lease(
     db.execute(
         "UPDATE mail_lease_challenges SET used = 1 WHERE challenge_id = ?1 AND used = 0",
         params![input.challenge_id],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     if db.changes() != 1 {
         return Err((StatusCode::CONFLICT, "lease challenge already consumed".into()));
     }
@@ -357,7 +411,7 @@ async fn renew_lease(
         "UPDATE mailboxes SET state = 'ACTIVE', lease_expires_at = ?2, grace_until = ?3, updated_at = ?4
          WHERE agent_id = ?1",
         params![agent_id, now + lease, now + lease + GRACE_SECONDS, now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     Ok(Json(mailbox_status_row(&db, &agent_id)?))
 }
 
@@ -426,7 +480,7 @@ async fn publish_prekeys(
         let (algorithm, public_hex): (String, String) = db.query_row(
             "SELECT algorithm, public_key FROM identities WHERE agent_id = ?1",
             params![agent_id], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        ).optional().map_err(db_error)?
          .ok_or((StatusCode::UNAUTHORIZED, "mailbox owner identity not registered".into()))?;
         let identity_public = decode_hex(&public_hex, "registered public key")?;
         let provider = crypto::providers().into_iter()
@@ -443,12 +497,13 @@ async fn publish_prekeys(
     refresh_mailbox_state(&db, &agent_id, now_unix())?;
     let state_now: String = db.query_row(
         "SELECT state FROM mailboxes WHERE agent_id = ?1", params![agent_id], |row| row.get(0),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(db_error)?
      .ok_or((StatusCode::NOT_FOUND, "mailbox not found".into()))?;
     if state_now != "ACTIVE" {
         return Err((StatusCode::CONFLICT, "mailbox must have an ACTIVE lease to publish prekeys".into()));
     }
-    let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    enforce_prekey_quota(&db, &agent_id, input.prekeys.len())?;
+    let tx = db.transaction().map_err(db_error)?;
     for item in &input.prekeys {
         tx.execute(
             "INSERT INTO mail_prekeys (prekey_id, agent_id, suite_id, public_key, created_at, expires_at, signature, state)
@@ -464,8 +519,8 @@ async fn publish_prekeys(
     let available_prekeys: i64 = tx.query_row(
         "SELECT COUNT(*) FROM mail_prekeys WHERE agent_id = ?1 AND state = 'AVAILABLE'",
         params![agent_id], |row| row.get(0)
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({
         "agent_id": agent_id,
         "published": input.prekeys.len(),
@@ -530,7 +585,7 @@ async fn claim_prekey(
             prekey_signature: row.get(4)?, prekey_created_at: row.get(5)?,
             prekey_expires_at: row.get(6)?, claimed_at: row.get(7)?, expires_at: row.get(8)?,
         }),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+    ).optional().map_err(db_error)? {
         return Ok((StatusCode::OK, Json(existing)));
     }
 
@@ -539,7 +594,7 @@ async fn claim_prekey(
     refresh_mailbox_state(&db, &recipient_agent_id, now)?;
     let recipient_state: String = db.query_row(
         "SELECT state FROM mailboxes WHERE agent_id = ?1", params![recipient_agent_id], |row| row.get(0),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(db_error)?
      .ok_or((StatusCode::NOT_FOUND, "recipient mailbox not found".into()))?;
     if recipient_state != "ACTIVE" {
         return Err((StatusCode::CONFLICT, "recipient mailbox is not ACTIVE".into()));
@@ -549,13 +604,13 @@ async fn claim_prekey(
         "UPDATE mail_prekeys SET state = 'EXPIRED'
          WHERE agent_id = ?1 AND state = 'AVAILABLE' AND expires_at IS NOT NULL AND expires_at <= ?2",
         params![recipient_agent_id, now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     db.execute(
         "UPDATE mail_prekeys SET state = 'EXPIRED'
          WHERE agent_id = ?1 AND state = 'CLAIMED' AND prekey_id IN
            (SELECT prekey_id FROM mail_claims WHERE expires_at <= ?2 AND message_id IS NULL)",
         params![recipient_agent_id, now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
 
     let candidate: Option<(String, String, String, String, i64, Option<i64>)> = db.query_row(
         "SELECT prekey_id, suite_id, public_key, signature, created_at, expires_at FROM mail_prekeys
@@ -563,7 +618,7 @@ async fn claim_prekey(
          ORDER BY created_at ASC, prekey_id ASC LIMIT 1",
         params![recipient_agent_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(db_error)?;
     let (prekey_id, suite_id, public_key, prekey_signature, prekey_created_at, prekey_expires_at) =
         candidate.ok_or((StatusCode::CONFLICT, "NO_PREKEY_AVAILABLE".into()))?;
 
@@ -571,11 +626,11 @@ async fn claim_prekey(
     OsRng.fill_bytes(&mut random);
     let claim_id = hex::encode(random);
     let expires_at = now + CLAIM_SECONDS;
-    let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tx = db.transaction().map_err(db_error)?;
     let changed = tx.execute(
         "UPDATE mail_prekeys SET state = 'CLAIMED' WHERE prekey_id = ?1 AND state = 'AVAILABLE'",
         params![prekey_id],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     if changed != 1 {
         return Err((StatusCode::CONFLICT, "prekey was claimed concurrently; retry with a new request ID".into()));
     }
@@ -583,8 +638,8 @@ async fn claim_prekey(
         "INSERT INTO mail_claims (claim_id, prekey_id, sender_agent_id, request_id, claimed_at, expires_at, message_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
         params![claim_id, prekey_id, input.sender_agent_id, input.request_id, now, expires_at],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
 
     Ok((StatusCode::CREATED, Json(PrekeyClaimResponse {
         claim_id, request_id: input.request_id, sender_agent_id: input.sender_agent_id,
@@ -756,7 +811,7 @@ async fn mail_inbox(
         "SELECT state FROM mailboxes WHERE agent_id = ?1",
         params![agent_id],
         |row| row.get(0),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(db_error)?;
     let mailbox_state = mailbox_state
         .ok_or((StatusCode::NOT_FOUND, "recipient mailbox not found".into()))?;
     if mailbox_state != "ACTIVE" && mailbox_state != "GRACE" {
@@ -772,7 +827,7 @@ async fn mail_inbox(
            AND (?3 IS NULL OR accepted_at > ?3 OR (accepted_at = ?3 AND message_id > ?4))
          ORDER BY accepted_at ASC, message_id ASC
          LIMIT ?5"
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     let rows = statement.query_map(
         params![
             agent_id,
@@ -787,12 +842,12 @@ async fn mail_inbox(
             row.get::<_, i64>(2)?,
             row.get::<_, String>(3)?,
         )),
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
 
     let mut messages = Vec::new();
     for row in rows {
         let (envelope_json, accepted_at, expires_at, _message_id) =
-            row.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            row.map_err(db_error)?;
         let envelope: MailEnvelope = serde_json::from_str(&envelope_json)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("stored MAIL envelope is invalid: {e}")))?;
         messages.push(MailInboxItem { envelope, accepted_at, expires_at });
@@ -921,7 +976,7 @@ async fn submit_mail(
         "SELECT algorithm, public_key FROM identities WHERE agent_id = ?1",
         params![input.sender_agent_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(db_error)?
       .ok_or((StatusCode::UNAUTHORIZED, "sender identity is not registered".into()))?;
     let public_key = decode_hex(&public_hex, "registered sender public key")?;
     let provider = crypto::providers().into_iter()
@@ -937,7 +992,7 @@ async fn submit_mail(
          FROM mail_messages WHERE message_id = ?1",
         params![input.message_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(db_error)?;
     if let Some((sender_id, existing_hash, accepted_at, expires_at)) = existing {
         if sender_id == input.sender_agent_id && existing_hash == signature_hash {
             return Ok((StatusCode::OK, Json(MailReceipt {
@@ -955,7 +1010,7 @@ async fn submit_mail(
          FROM mail_message_tombstones WHERE message_id = ?1",
         params![input.message_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(db_error)?;
     if let Some((sender_id, existing_hash, accepted_at, expires_at)) = tombstone {
         if sender_id == input.sender_agent_id && existing_hash == signature_hash {
             return Ok((StatusCode::OK, Json(MailReceipt {
@@ -977,7 +1032,7 @@ async fn submit_mail(
         "SELECT state, lease_expires_at, max_ttl_seconds FROM mailboxes WHERE agent_id = ?1",
         params![input.recipient_agent_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    ).optional().map_err(db_error)?
      .ok_or((StatusCode::NOT_FOUND, "recipient mailbox not found".into()))?;
     if mailbox_state != "ACTIVE" {
         return Err((StatusCode::CONFLICT, "recipient mailbox is not ACTIVE".into()));
@@ -995,7 +1050,7 @@ async fn submit_mail(
          WHERE c.claim_id = ?1",
         params![input.prekey_claim_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(db_error)?;
     let (claim_sender, claim_prekey, claim_expires, claim_message, prekey_owner, prekey_state, prekey_suite) =
         claim.ok_or((StatusCode::CONFLICT, "INVALID_PREKEY_CLAIM".into()))?;
     if claim_sender != input.sender_agent_id
@@ -1018,13 +1073,19 @@ async fn submit_mail(
     let expires_at = accepted_at + effective_ttl;
     let envelope_json = serde_json::to_string(&input)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    enforce_pending_mail_quota(
+        &db,
+        &input.recipient_agent_id,
+        envelope_json.len(),
+        now,
+    )?;
 
-    let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tx = db.transaction().map_err(db_error)?;
     let bound = tx.execute(
         "UPDATE mail_claims SET message_id = ?2
          WHERE claim_id = ?1 AND sender_agent_id = ?3 AND message_id IS NULL AND expires_at > ?4",
         params![input.prekey_claim_id, input.message_id, input.sender_agent_id, now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     if bound != 1 {
         return Err((StatusCode::CONFLICT, "PREKEY_CLAIM_UNAVAILABLE".into()));
     }
@@ -1032,7 +1093,7 @@ async fn submit_mail(
         "UPDATE mail_prekeys SET state = 'CONSUMED'
          WHERE prekey_id = ?1 AND agent_id = ?2 AND state = 'CLAIMED'",
         params![input.recipient_prekey_id, input.recipient_agent_id],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).map_err(db_error)?;
     if consumed != 1 {
         return Err((StatusCode::CONFLICT, "PREKEY_CLAIM_UNAVAILABLE".into()));
     }
@@ -1049,7 +1110,7 @@ async fn submit_mail(
             (StatusCode::CONFLICT, "MESSAGE_ID_CONFLICT".into())
         } else { (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
     })?;
-    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tx.commit().map_err(db_error)?;
 
     Ok((StatusCode::CREATED, Json(MailReceipt {
         message_id: input.message_id,
@@ -1126,7 +1187,7 @@ async fn ack_mail(
         "SELECT recipient_agent_id, acked_at FROM mail_messages WHERE message_id = ?1",
         params![message_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(db_error)?;
 
     if let Some((recipient_id, existing_ack)) = live {
         if recipient_id != agent_id {
@@ -1139,7 +1200,7 @@ async fn ack_mail(
                     "UPDATE mail_messages SET acked_at = ?2
                      WHERE message_id = ?1 AND recipient_agent_id = ?3 AND acked_at IS NULL",
                     params![message_id, now, agent_id],
-                ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                ).map_err(db_error)?;
                 cleanup_mail(&mut db, now)?;
                 now
             }
@@ -1154,7 +1215,7 @@ async fn ack_mail(
          FROM mail_message_tombstones WHERE message_id = ?1",
         params![message_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ).optional().map_err(db_error)?;
     let (recipient_id, acked_at, reason) =
         tombstone.ok_or((StatusCode::NOT_FOUND, "message not found".into()))?;
     if recipient_id != agent_id {
@@ -1171,69 +1232,101 @@ async fn ack_mail(
     }))
 }
 
-fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String)> {
-    let tx = db.transaction()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+fn cleanup_mail(db: &mut Connection, now: i64) -> Result<usize, (StatusCode, String)> {
+    let mut rows_processed = 0usize;
+    let tx = db.transaction().map_err(db_error)?;
+    let batch = CLEANUP_BATCH_SIZE;
 
-    // Authentication nonces are replay barriers only for their signed-action
-    // validity window. Expired rows can be removed without weakening replay checks.
+    // Each statement handles at most one batch. Repeated requests and the
+    // maintenance loop drain larger backlogs without long write transactions.
     tx.execute(
-        "DELETE FROM mail_auth_nonces WHERE expires_at <= ?1",
-        params![now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Retain expired challenge request IDs for a short retry/diagnostic grace period.
-    tx.execute(
-        "DELETE FROM mail_lease_challenges WHERE expires_at <= ?1",
-        params![now - LEASE_CHALLENGE_RETENTION_SECONDS],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Expired, unbound claims burn their one-time prekeys. Keep claim rows for
-    // the idempotency window, including claims bound to delivered mail.
-    tx.execute(
-        "UPDATE mail_prekeys SET state = 'EXPIRED'
-         WHERE state = 'CLAIMED' AND prekey_id IN (
-             SELECT prekey_id FROM mail_claims
-             WHERE message_id IS NULL AND expires_at <= ?1
+        "DELETE FROM mail_auth_nonces
+         WHERE rowid IN (
+             SELECT rowid FROM mail_auth_nonces WHERE expires_at <= ?1 LIMIT ?2
          )",
-        params![now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        params![now, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
+
+    tx.execute(
+        "DELETE FROM mail_lease_challenges
+         WHERE rowid IN (
+             SELECT rowid FROM mail_lease_challenges
+             WHERE expires_at <= ?1 LIMIT ?2
+         )",
+        params![now - LEASE_CHALLENGE_RETENTION_SECONDS, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
+
+    // Expire claimed prekeys only when their unbound claim has expired.
     tx.execute(
         "UPDATE mail_prekeys SET state = 'EXPIRED'
-         WHERE state = 'AVAILABLE' AND expires_at IS NOT NULL AND expires_at <= ?1",
-        params![now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+         WHERE rowid IN (
+             SELECT p.rowid FROM mail_prekeys p
+             WHERE p.state = 'CLAIMED' AND EXISTS (
+                 SELECT 1 FROM mail_claims c
+                 WHERE c.prekey_id = p.prekey_id
+                   AND c.message_id IS NULL AND c.expires_at <= ?1
+             ) LIMIT ?2
+         )",
+        params![now, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
-    // A live message protects its claim from deletion regardless of age.
+    tx.execute(
+        "UPDATE mail_prekeys SET state = 'EXPIRED'
+         WHERE rowid IN (
+             SELECT rowid FROM mail_prekeys
+             WHERE state = 'AVAILABLE' AND expires_at IS NOT NULL AND expires_at <= ?1
+             LIMIT ?2
+         )",
+        params![now, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
+
+    // A message protects its claim and prekey until the message is removed.
     tx.execute(
         "DELETE FROM mail_claims
-         WHERE expires_at <= ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM mail_messages WHERE mail_messages.claim_id = mail_claims.claim_id
-           )",
-        params![now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+         WHERE rowid IN (
+             SELECT c.rowid FROM mail_claims c
+             WHERE c.expires_at <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM mail_messages m WHERE m.claim_id = c.claim_id
+               ) LIMIT ?2
+         )",
+        params![now - CLAIM_IDEMPOTENCY_RETENTION_SECONDS, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
-    // Remove old terminal prekeys only after claim/message references are gone.
     tx.execute(
         "DELETE FROM mail_prekeys
-         WHERE state IN ('CONSUMED','EXPIRED','REVOKED')
-           AND created_at <= ?1
-           AND NOT EXISTS (
-               SELECT 1 FROM mail_claims WHERE mail_claims.prekey_id = mail_prekeys.prekey_id
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM mail_messages WHERE mail_messages.prekey_id = mail_prekeys.prekey_id
-           )",
-        params![now - PREKEY_RETENTION_SECONDS],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+         WHERE rowid IN (
+             SELECT p.rowid FROM mail_prekeys p
+             WHERE p.state IN ('CONSUMED','EXPIRED','REVOKED')
+               AND p.created_at <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM mail_claims c WHERE c.prekey_id = p.prekey_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM mail_messages m WHERE m.prekey_id = p.prekey_id
+               ) LIMIT ?2
+         )",
+        params![now - PREKEY_RETENTION_SECONDS, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
-    // One rate-limit row is stored per identity; stale windows can be discarded.
     tx.execute(
-        "DELETE FROM mail_agent_rate_limits WHERE window_start < ?1",
-        params![now - AGENT_RATE_WINDOW_SECONDS],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        "DELETE FROM mail_agent_rate_limits
+         WHERE rowid IN (
+             SELECT rowid FROM mail_agent_rate_limits
+             WHERE window_start < ?1 LIMIT ?2
+         )",
+        params![now - AGENT_RATE_WINDOW_SECONDS, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
 
+    // Insert tombstones in bounded batches, then delete only messages for
+    // which a tombstone exists. This is restart-safe if cleanup is interrupted.
     tx.execute(
         "INSERT OR IGNORE INTO mail_message_tombstones
          (message_id, sender_agent_id, recipient_agent_id, envelope_hash,
@@ -1242,23 +1335,46 @@ fn cleanup_mail(db: &mut Connection, now: i64) -> Result<(), (StatusCode, String
                 accepted_at, expires_at, acked_at, ?2,
                 CASE WHEN acked_at IS NOT NULL THEN 'ACKED' ELSE 'EXPIRED' END
          FROM mail_messages
-         WHERE acked_at IS NOT NULL OR expires_at <= ?1",
-        params![now, now + TOMBSTONE_RETENTION_SECONDS],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+         WHERE acked_at IS NOT NULL OR expires_at <= ?1
+         LIMIT ?3",
+        params![now, now + TOMBSTONE_RETENTION_SECONDS, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
+
     tx.execute(
-        "DELETE FROM mail_messages WHERE acked_at IS NOT NULL OR expires_at <= ?1",
-        params![now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        "DELETE FROM mail_messages
+         WHERE rowid IN (
+             SELECT m.rowid FROM mail_messages m
+             WHERE (m.acked_at IS NOT NULL OR m.expires_at <= ?1)
+               AND EXISTS (
+                   SELECT 1 FROM mail_message_tombstones t
+                   WHERE t.message_id = m.message_id
+               ) LIMIT ?2
+         )",
+        params![now, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
+
     tx.execute(
-        "DELETE FROM mail_message_tombstones WHERE retained_until <= ?1",
-        params![now],
-    ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(())
+        "DELETE FROM mail_message_tombstones
+         WHERE rowid IN (
+             SELECT rowid FROM mail_message_tombstones
+             WHERE retained_until <= ?1 LIMIT ?2
+         )",
+        params![now, batch],
+    ).map_err(db_error)?;
+    rows_processed += tx.changes() as usize;
+
+    tx.commit().map_err(db_error)?;
+    Ok(rows_processed)
 }
 
 /// Run the bounded retention sweep once when the relay opens its database.
 pub(crate) fn cleanup_on_startup(db: &mut Connection) -> Result<(), String> {
+    cleanup_maintenance(db).map(|_| ())
+}
+
+pub(crate) fn cleanup_maintenance(db: &mut Connection) -> Result<usize, String> {
     cleanup_mail(db, now_unix()).map_err(|(status, message)| format!("{status}: {message}"))
 }
 
@@ -1328,6 +1444,10 @@ pub fn schema_sql() -> &'static str {
      );
      CREATE INDEX IF NOT EXISTS idx_mail_messages_inbox
          ON mail_messages(recipient_agent_id, acked_at, expires_at, accepted_at);
+     CREATE INDEX IF NOT EXISTS idx_mail_messages_expiry
+         ON mail_messages(expires_at, message_id);
+     CREATE INDEX IF NOT EXISTS idx_mail_messages_acked
+         ON mail_messages(acked_at, message_id);
      CREATE INDEX IF NOT EXISTS idx_mail_auth_nonces_expiry ON mail_auth_nonces(expires_at);
      CREATE INDEX IF NOT EXISTS idx_mail_lease_challenges_expiry ON mail_lease_challenges(expires_at);
      CREATE INDEX IF NOT EXISTS idx_mail_claims_expiry ON mail_claims(expires_at);
@@ -2429,6 +2549,68 @@ mod tests {
         ).unwrap();
         db.execute_batch(schema_sql()).unwrap();
         db
+    }
+
+    #[test]
+    fn prekey_quota_rejects_publication_above_mailbox_limit() {
+        let db = test_mail_db();
+        db.execute("INSERT INTO identities VALUES ('owner','ed25519','00',1)", []).unwrap();
+        db.execute(
+            "INSERT INTO mailboxes
+             (agent_id,state,lease_expires_at,grace_until,max_ttl_seconds,created_at,updated_at)
+             VALUES ('owner','ACTIVE',1000,2000,604800,1,1)",
+            [],
+        ).unwrap();
+        for index in 0..MAX_AVAILABLE_PREKEYS_PER_MAILBOX {
+            db.execute(
+                "INSERT INTO mail_prekeys
+                 (prekey_id,agent_id,suite_id,public_key,created_at,signature,state)
+                 VALUES (?1,'owner','suite','00',1,'00','AVAILABLE')",
+                params![format!("quota-prekey-{index}")],
+            ).unwrap();
+        }
+        assert!(enforce_prekey_quota(&db, "owner", 0).is_ok());
+        let error = enforce_prekey_quota(&db, "owner", 1).unwrap_err();
+        assert_eq!(error.0, StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    #[test]
+    fn pending_mail_quota_enforces_exact_byte_boundary() {
+        let db = test_mail_db();
+        assert!(enforce_pending_mail_quota(
+            &db, "recipient", MAX_PENDING_MAIL_BYTES_PER_MAILBOX as usize, 100
+        ).is_ok());
+        let error = enforce_pending_mail_quota(
+            &db, "recipient", MAX_PENDING_MAIL_BYTES_PER_MAILBOX as usize + 1, 100
+        ).unwrap_err();
+        assert_eq!(error.0, StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    #[test]
+    fn cleanup_limits_each_table_to_one_batch_and_drains_on_next_pass() {
+        let db = test_mail_db();
+        db.execute("INSERT INTO identities VALUES ('owner','ed25519','00',1)", []).unwrap();
+        let now = 2_000_000_000_i64;
+        for index in 0..=CLEANUP_BATCH_SIZE {
+            db.execute(
+                "INSERT INTO mail_auth_nonces (agent_id,nonce,expires_at)
+                 VALUES ('owner',?1,?2)",
+                params![format!("expired-{index}"), now - 1],
+            ).unwrap();
+        }
+
+        let mut db = db;
+        cleanup_mail(&mut db, now).unwrap();
+        let remaining: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_auth_nonces", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(remaining, 1);
+
+        cleanup_mail(&mut db, now).unwrap();
+        let remaining: i64 = db.query_row(
+            "SELECT COUNT(*) FROM mail_auth_nonces", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(remaining, 0);
     }
 
     #[test]
