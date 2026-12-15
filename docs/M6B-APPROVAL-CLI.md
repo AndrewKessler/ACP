@@ -37,6 +37,8 @@ Copy deploy/acp-approval-profile.example.json to:
 
 %USERPROFILE%\.acp\approval-profile.json
 
+The profile format is specified by schemas/approval-profile.v1.json.
+
 Edit these fields:
 
 | Field | Meaning |
