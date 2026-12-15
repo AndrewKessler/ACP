@@ -15,6 +15,7 @@ dev = ["pytest>=8"]
 [project.scripts]
 acp = "acp.cli:main"
 acp-signer = "acp.signer_service:main"
+acp-approve = "acp.approval_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
