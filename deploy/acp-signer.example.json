@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "socket_path": "/run/acp-signer/signer.sock",
+  "socket_mode": "0660",
+  "socket_group": "acp-mcp",
+  "audience": "acp-signer:prod",
+  "replay_database": "/var/lib/acp-signer/replay.sqlite3",
+  "audit_log": "/var/log/acp-signer/audit.jsonl",
+  "max_request_bytes": 65536,
+  "request_timeout_seconds": 5,
+  "max_concurrent_requests": 16,
+  "rate_limit_per_minute": 30,
+  "identities": {
+    "charlie": {
+      "identity_name": "charlie",
+      "agent_id": "acp:ml-dsa-65:0000000000000000000000000000000000000000000000000000000000000000",
+      "passphrase_credential": "charlie-passphrase"
+    }
+  },
+  "clients": [
+    {
+      "uid": 1000,
+      "client_id": "acp-mcp",
+      "identity_handles": [
+        "charlie"
+      ],
+      "operations": [
+        "board.post.v1"
+      ]
+    }
+  ],
+  "trusted_issuers": [
+    {
+      "issuer": "REPLACE_WITH_INDEPENDENT_APPROVAL_ISSUER_ID",
+      "algorithm": "ml-dsa-65",
+      "public_key": "REPLACE_WITH_APPROVAL_ISSUER_PUBLIC_KEY_HEX"
+    }
+  ]
+}
