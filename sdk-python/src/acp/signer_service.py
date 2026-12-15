@@ -85,7 +85,11 @@ class AuditLog:
         if self.path.exists() and not self.path.is_file():
             raise RuntimeError("signer audit path must be a regular file")
         self._lock = Lock()
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = os.open(
+            self.path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
         try:
             os.fchmod(fd, 0o600)
         finally:
@@ -96,7 +100,11 @@ class AuditLog:
             dict(event), sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8") + b"\n"
         with self._lock:
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            fd = os.open(
+                self.path,
+                os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
             try:
                 os.fchmod(fd, 0o600)
                 view = memoryview(record)
@@ -170,7 +178,10 @@ def _read_credential(name: str) -> str:
         or not path.is_file()
     ):
         raise RuntimeError(f"required systemd credential is unavailable: {name}")
-    if path.stat().st_size > 4096:
+    credential_info = path.stat()
+    if stat.S_IMODE(credential_info.st_mode) & 0o077:
+        raise RuntimeError(f"systemd credential permissions are too broad: {name}")
+    if credential_info.st_size > 4096:
         raise RuntimeError(f"systemd credential is too large: {name}")
     value = path.read_text(encoding="utf-8")
     # Remove only a conventional trailing line ending; preserve passphrase spaces.
@@ -347,7 +358,16 @@ class SignerService:
     def load(cls, config_path: str | Path) -> "SignerService":
         if sys.platform != "linux":
             raise RuntimeError("ACP private signer service currently requires Linux SO_PEERCRED")
-        raw = Path(config_path).read_bytes()
+        config_file = Path(config_path)
+        config_info = config_file.lstat()
+        if (
+            not stat.S_ISREG(config_info.st_mode)
+            or config_file.is_symlink()
+            or config_info.st_uid != 0
+            or stat.S_IMODE(config_info.st_mode) & 0o022
+        ):
+            raise RuntimeError("signer configuration must be a root-owned regular file not writable by group or other")
+        raw = config_file.read_bytes()
         if len(raw) > 1_048_576:
             raise ValueError("signer configuration exceeds 1 MiB")
         parsed = _load_json_object(raw)
@@ -365,7 +385,7 @@ class SignerService:
                     not stat.S_ISDIR(directory_info.st_mode)
                     or identity_directory.is_symlink()
                     or directory_info.st_uid != os.geteuid()
-                    or stat.S_IMODE(directory_info.st_mode) & 0o077
+                    or stat.S_IMODE(directory_info.st_mode) != 0o700
                 ):
                     raise RuntimeError("signer identity directory must be owned by the service UID and inaccessible to group/other")
 
@@ -378,7 +398,7 @@ class SignerService:
                     not stat.S_ISREG(identity_info.st_mode)
                     or identity_path.is_symlink()
                     or identity_info.st_uid != os.geteuid()
-                    or stat.S_IMODE(identity_info.st_mode) & 0o077
+                    or stat.S_IMODE(identity_info.st_mode) != 0o600
                 ):
                     raise RuntimeError(f"identity file for {handle} must be service-owned and mode 0600")
 
@@ -668,9 +688,10 @@ class SignerService:
         parent = self.socket_path.parent
         if not parent.is_dir() or parent.is_symlink():
             raise RuntimeError("signer socket parent must be an existing, non-symlink directory")
-        parent_mode = stat.S_IMODE(parent.stat().st_mode)
-        if parent_mode & 0o002:
-            raise RuntimeError("signer socket parent directory must not be world-writable")
+        parent_info = parent.stat()
+        parent_mode = stat.S_IMODE(parent_info.st_mode)
+        if parent_info.st_uid != os.geteuid() or parent_mode & 0o022:
+            raise RuntimeError("signer socket parent must be service-owned and not group/world-writable")
 
         if self.socket_path.exists() or self.socket_path.is_symlink():
             existing = self.socket_path.lstat()
